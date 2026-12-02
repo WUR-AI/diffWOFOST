@@ -27,7 +27,9 @@ def pytest_addoption(parser):
 
 
 LOCAL_TEST_DIR = Path(__file__).parent / "physical_models" / "test_data"
-BASE_PCSE_URL = "https://raw.githubusercontent.com/ajwdewit/pcse/refs/heads/master/tests/test_data"
+BASE_PCSE_URL = (
+    "https://raw.githubusercontent.com/ajwdewit/pcse/refs/heads/master/tests/test_data/wofost72"
+)
 
 model_names = [
     "leafdynamics",
