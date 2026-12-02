@@ -230,6 +230,9 @@ class Engine(PcseEngine):
         drv = next(self.weatherdataprovider)
         if "DAY" in drv:
             assert drv["DAY"] == day, "Wrong day!"
+        # PCSE derives the daytime temperature when the weather record has none.
+        if "DTEMP" not in drv and "TEMP" in drv and "TMAX" in drv:
+            drv["DTEMP"] = (drv["TEMP"] + drv["TMAX"]) / 2.0
         return drv
 
 

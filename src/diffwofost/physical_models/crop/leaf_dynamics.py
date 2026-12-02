@@ -450,12 +450,13 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
 
 
 class WOFOST_Leaf_Dynamics_N(WOFOST_Leaf_Dynamics):
-    """Leaf dynamics with nitrogen-stress effects on ageing and juvenile expansion.
+    """Leaf dynamics with nitrogen-stress effects on leaf ageing.
 
-    This is the WOFOST 8.1 leaf module. Relative to ``WOFOST_Leaf_Dynamics`` it
-    multiplies age-driven leaf death by the nitrogen stress factor ``NSLLV`` and
-    reduces exponential leaf expansion under nitrogen and water stress while
-    DVS < 0.2 and LAI < 0.75. Leaf biomass can also be reallocated to storage organs.
+    This is the WOFOST 8.1 leaf module as shipped in PCSE 6.1. Relative to
+    ``WOFOST_Leaf_Dynamics`` it multiplies age-driven leaf death by the nitrogen
+    stress factor ``NSLLV``. Leaf biomass can also be reallocated to storage
+    organs. PCSE 6.0 scaled exponential leaf expansion by ``RFTRA * RFRGRL``
+    while DVS < 0.2 and LAI < 0.75; PCSE 6.1 no longer does.
 
     **Gradient mapping (which parameters have a gradient):**
 
@@ -463,11 +464,10 @@ class WOFOST_Leaf_Dynamics_N(WOFOST_Leaf_Dynamics):
 
     | Output | Parameters influencing it          |
     |--------|------------------------------------|
-    | LAI    | NSLLV, RFRGRL, REALLOC_LV          |
+    | LAI    | NSLLV, REALLOC_LV                  |
     | TWLV   | REALLOC_LV                         |
 
     [!NOTE]
-    ``DVS < 0.2`` and ``LAI < 0.75`` are fixed cutoffs, not parameters.
     ``SPAN`` keeps the straight-through estimator of the parent class when it is calibrated.
     """
 
@@ -485,18 +485,6 @@ class WOFOST_Leaf_Dynamics_N(WOFOST_Leaf_Dynamics):
         rates.DALV = torch.minimum(rates.DALV * kiosk["NSLLV"], states.WLV)
         rates.DALV = emerged * rates.DALV
         rates.DRLV = torch.maximum(rates.DSLV, rates.DALV)
-
-        # Nutrient and water stress during juvenile stage:
-        juvenile = emerged & (kiosk["DVS"] < 0.2) & (states.LAI < 0.75)
-        factor = torch.where(juvenile, kiosk["RFTRA"] * kiosk["RFRGRL"], 1.0 + self._zero)
-        expanding = states.LAIEXP < 6.0
-        rates.GLAIEX = torch.where(expanding & emerged, rates.GLAIEX * factor, rates.GLAIEX)
-        leaf_area_growth = torch.minimum(rates.GLAIEX, rates.GLASOL)
-        rates.SLAT = torch.where(
-            emerged & expanding & (rates.GRLV > self._epsilon),
-            leaf_area_growth / (rates.GRLV + self._epsilon),
-            rates.SLAT,
-        )
 
     def _apply_reallocation(self, leaf_biomass: torch.Tensor) -> torch.Tensor:
         # Uniformly reduce leaf biomass in case of reallocation

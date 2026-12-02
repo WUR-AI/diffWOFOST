@@ -105,10 +105,10 @@ def _example_soil():
     return {"RDMSOL": float(rootable), "SoilProfileDescription": profile}
 
 
-def _agro(timed_events="null"):
+def _agro(timed_events="null", calendar="CropCalendar", end_days=300, extra=""):
     """Campaign covering the weather series. ``timed_events`` is a YAML fragment."""
     start, _end = _period()
-    harvest = start + dt.timedelta(days=300)
+    harvest = start + dt.timedelta(days=end_days)
     # The reader opens the path itself. A fixed /tmp path does not exist on Windows.
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
         agro_path = Path(handle.name)
@@ -116,14 +116,15 @@ def _agro(timed_events="null"):
             f"""
 AgroManagement:
 - {start.isoformat()}:
-    CropCalendar:
+    {calendar}:
         crop_name: {_CROP_NAME}
         variety_name: {_VARIETY_NAME}
         crop_start_date: {start.isoformat()}
         crop_start_type: sowing
         crop_end_date: {harvest.isoformat()}
         crop_end_type: harvest
-        max_duration: 300
+        max_duration: {end_days}
+{extra}
     TimedEvents: {timed_events}
     StateEvents: null
 """
@@ -134,8 +135,9 @@ AgroManagement:
         agro_path.unlink(missing_ok=True)
 
 
-def _providers(timed_events="null"):
+def _providers(timed_events="null", **agro):
     crop = YAMLCropDataProvider(Wofost81_NWLP_MLWB_SNOMIN)
+    crop.set_active_crop(_CROP_NAME, _VARIETY_NAME)
     soil = _example_soil()
     n_layers = len(soil["SoilProfileDescription"]["SoilLayers"])
     # WAV, CO2, NH4I and NO3I have no default. The amounts sit inside the
@@ -146,7 +148,11 @@ def _providers(timed_events="null"):
         NH4I=[10.0] * n_layers,
         NO3I=[1.0] * n_layers,
     )
-    return crop, soil, site, _agro(timed_events)
+    # PCSE 6.1 layered evapotranspiration requires OMEGAC. The published wheat
+    # file does not define it. 1.0 leaves the compensation multiplier at 1.
+    if "OMEGAC" not in crop:
+        site["OMEGAC"] = 1.0
+    return crop, soil, site, _agro(timed_events, **agro)
 
 
 def _config():
@@ -211,8 +217,8 @@ def _assert_series(reference, model, tol=1e-4, names=None, tolerances=None):
                 )
 
 
-def _run_pcse(output_vars, site_overrides=None, timed_events="null", n_days=None):
-    crop, soil, site, agro = _providers(timed_events)
+def _run_pcse(output_vars, site_overrides=None, timed_events="null", n_days=None, **agro):
+    crop, soil, site, agro = _providers(timed_events, **agro)
     if site_overrides:
         site = {**site, **site_overrides}
     rows = _weather_rows(n_days)
@@ -226,8 +232,8 @@ def _run_pcse(output_vars, site_overrides=None, timed_events="null", n_days=None
     return reference.get_output()
 
 
-def _run_diff(overrides=None, timed_events="null", n_days=None):
-    crop, soil, site, agro = _providers(timed_events)
+def _run_diff(overrides=None, timed_events="null", n_days=None, **agro):
+    crop, soil, site, agro = _providers(timed_events, **agro)
     params = ParameterProvider(cropdata=crop, soildata=soil, sitedata=site)
     params.set_active_crop(_CROP_NAME, _VARIETY_NAME, "sowing", "harvest")
     for name, value in (overrides or {}).items():
@@ -567,3 +573,29 @@ def test_mixed_ifunrn_matches_independent_runs():
             diverged = True
             break
     assert diverged
+
+
+def test_crop_residues_match_pcse():
+    """Harvest residues ploughed into SNOMIN match PCSE on the following days."""
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    extra = """
+        frac_LV_harvested: 0.5
+        frac_ST_harvested: 0.8
+        frac_SO_harvested: 1.0
+        ploughing_depth: 25"""
+    names = [*_DAILY, *_PROFILE]
+    reference = _run_pcse(
+        names,
+        n_days=_SHORT_RUN,
+        calendar="CropCalendarWithCropResidues",
+        end_days=20,
+        extra=extra,
+    )
+    model = _run_diff(
+        n_days=_SHORT_RUN,
+        calendar="CropCalendarWithCropResidues",
+        end_days=20,
+        extra=extra,
+    )
+    _assert_series(reference, model, names=names)

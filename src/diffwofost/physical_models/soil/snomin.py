@@ -342,7 +342,9 @@ class SNOMIN(SimulationObject):
         self._NO3I = no3
 
         # Connect the module to the AgroManager amendment signal.
+        self._flag_include_crop_residues = False
         self._connect_signal(self._on_APPLY_N_SNOMIN, signals.apply_n_snomin)
+        self._connect_signal(self._apply_crop_residues, signals.apply_crop_residues_snomin)
 
     def calc_rates(self, day: datetime.date, drv):
         """Rates of ageing, mineralisation, nitrification, uptake and leaching."""
@@ -352,6 +354,11 @@ class SNOMIN(SimulationObject):
         kiosk = self.kiosk
         profile = self.soiln_profile
         delt = 1.0
+        # Crop residues are signalled when the crop finishes. Incorporation waits
+        # until this rate step, after every pool has integrated.
+        if self._flag_include_crop_residues:
+            self._flag_include_crop_residues = False
+            self._include_crop_residues()
         # External inputs, converted to metres and kg m-2 where SNOMIN needs them.
         temperature = _as_tensor(drv.TEMP if hasattr(drv, "TEMP") else drv["TEMP"])
         infiltration = kiosk["RIN"] * _CM_TO_M
@@ -583,6 +590,51 @@ class SNOMIN(SimulationObject):
         self._RNORGAM = torch.cat((self._RNORGAM, norg_am.unsqueeze(0) * _M2_TO_HA), dim=0)
         self._RNH4AM = nh4_am * _M2_TO_HA
         self._RNO3AM = no3_am * _M2_TO_HA
+
+    def _apply_crop_residues(
+        self, frac_LV_harvested, frac_ST_harvested, frac_SO_harvested, ploughing_depth
+    ):
+        """Remember a harvest residue event until the next rate step."""
+        self._flag_include_crop_residues = True
+        self._frac_LV_harvested = frac_LV_harvested
+        self._frac_ST_harvested = frac_ST_harvested
+        self._frac_SO_harvested = frac_SO_harvested
+        self._ploughing_depth = ploughing_depth
+
+    def _include_crop_residues(self):
+        """Plough harvest residues and roots in as two organic amendments.
+
+        Shoot residues use the ploughing depth. Roots use the current rooting
+        depth. The nitrogen assigned to each shoot organ is the product used
+        by PCSE 6.1: residue biomass times that organ's nitrogen amount.
+        """
+        kiosk = self.kiosk
+        leaf = (1.0 - _as_tensor(self._frac_LV_harvested)) * kiosk["WLV"]
+        stem = (1.0 - _as_tensor(self._frac_ST_harvested)) * kiosk["WST"]
+        storage = (1.0 - _as_tensor(self._frac_SO_harvested)) * kiosk["WSO"]
+        shoot = leaf + stem + storage
+        shoot_nitrogen = (
+            leaf * kiosk["NamountLV"] + stem * kiosk["NamountST"] + storage * kiosk["NamountSO"]
+        )
+        self._on_APPLY_N_SNOMIN(
+            amount=shoot,
+            application_depth=self._ploughing_depth,
+            cnratio=shoot * _OM_TO_C / torch.clamp(shoot_nitrogen, min=0.001),
+            f_orgmat=1.0,
+            f_NH4N=0.0,
+            f_NO3N=0.0,
+            initial_age=0.99,
+        )
+        root = kiosk["WRT"]
+        self._on_APPLY_N_SNOMIN(
+            amount=root,
+            application_depth=kiosk["RD"],
+            cnratio=root * _OM_TO_C / torch.clamp(kiosk["NamountRT"], min=0.001),
+            f_orgmat=1.0,
+            f_NH4N=0.0,
+            f_NO3N=0.0,
+            initial_age=1.57,
+        )
 
     def _check_mass_balances(self, day, delt):
         states = self.states

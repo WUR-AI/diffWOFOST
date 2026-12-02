@@ -740,9 +740,8 @@ class WOFOST81_Assimilation(SimulationObject):
             kiosk["NamountLV"], self.params.shape, dtype=self.dtype, device=self.device
         )
         irrad = drv["IRRAD"]
-        # TMPFTB uses the daily mean temperature. EFFTB uses the daytime
-        # temperature, matching PCSE's WOFOST 8.1 assimilation.
-        temp = drv["TEMP"]
+        # PCSE 6.1 evaluates both response tables at the daytime temperature.
+        # Released PCSE 6.0 evaluated TMPFTB at the daily mean.
         dtemp = drv["DTEMP"]
         tmin = drv["TMIN"]
 
@@ -764,7 +763,7 @@ class WOFOST81_Assimilation(SimulationObject):
 
         # Daily gross assimilation.
         # CO2 and temperature response factors of AMAX.
-        tmpf = params.TMPFTB(temp)
+        tmpf = params.TMPFTB(dtemp)
         eff = params.EFFTB(dtemp) * params.CO2EFFTB(params.CO2)
 
         # Gross assimilation, then the low-minimum-temperature correction.

@@ -6,7 +6,7 @@ import torch
 from numpy.testing import assert_array_almost_equal
 from pcse.base.parameter_providers import ParameterProvider
 from pcse.base.variablekiosk import VariableKiosk
-from pcse.crop.partitioning import DVS_Partitioning_N as PcsePartitioningN
+from pcse.crop.wofost.partitioning import DVS_Partitioning_N as PcsePartitioningN
 from pcse.models import Wofost72_PP
 from diffwofost.physical_models.config import Configuration
 from diffwofost.physical_models.crop.partitioning import DVS_Partitioning

@@ -76,6 +76,9 @@ def _augment_params_for_variant(crop_model_params_provider, variant: str, device
             ),
         ]
         crop_model_params_provider.set_override("soil_profile", soil_profile, check=False)
+        crop_model_params_provider.set_override(
+            "OMEGAC", torch.tensor(1.0, dtype=torch.float64, device=device), check=False
+        )
 
 
 def get_test_diff_evapotranspiration_model(device: str = "cpu"):
@@ -639,6 +642,7 @@ def _minimal_parvalues(device: str, *, include_co2: bool = False, include_layers
             SimpleNamespace(SMW=0.16, SMFCF=0.30, SM0=0.41, CRAIRC=0.06, Thickness=20.0),
         ]
         pars["soil_profile"] = soil_profile
+        pars["OMEGAC"] = torch.tensor(1.0, dtype=dtype, device=device)
 
     return ParameterProvider(cropdata=pars)
 
@@ -819,7 +823,7 @@ def test_co2_evapotranspiration_matches_pcse():
     """CO2-adjusted transpiration follows PCSE when the canopy has emerged."""
     from pcse.base.parameter_providers import ParameterProvider
     from pcse.base.variablekiosk import VariableKiosk
-    from pcse.crop.evapotranspiration import EvapotranspirationCO2 as PcseCO2
+    from pcse.crop.wofost.evapotranspiration import EvapotranspirationCO2 as PcseCO2
     from diffwofost.physical_models.config import ComputeConfig
 
     ComputeConfig.set_dtype(torch.float64)

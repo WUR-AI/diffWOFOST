@@ -155,6 +155,7 @@ class WaterBalanceLayered(SimulationObject):
         WAVBOT = Tensor(-99.0)
         SS = Tensor(-99.0)
         BOTTOMFLOWT = Tensor(-99.0)
+        DSOS = Tensor(0.0)
 
     class RateVariables(TensorRatesTemplate):
         Flow = Tensor(0.0)
@@ -169,6 +170,7 @@ class WaterBalanceLayered(SimulationObject):
         DSS = Tensor(0.0)
         DTSR = Tensor(0.0)
         BOTTOMFLOW = Tensor(0.0)
+        RDSOS = Tensor(0.0)
 
     def initialize(self, day, kiosk, parvalues, shape=None):
         """Build the soil profile and the initial moisture distribution."""
@@ -194,7 +196,7 @@ class WaterBalanceLayered(SimulationObject):
         flow = torch.zeros((n_layers + 1, *batch), dtype=self._dtype, device=self._device)
         self.states = self.StateVariables(
             kiosk,
-            publish=["WC", "SM", "EVST"],
+            publish=["WC", "SM", "EVST", "DSOS"],
             do_not_broadcast=self._LAYER_STATES,
             WTRAT=0.0,
             EVST=0.0,
@@ -217,6 +219,7 @@ class WaterBalanceLayered(SimulationObject):
             WAVUPP=totals["WAVUPP"],
             WAVLOW=totals["WAVLOW"],
             WAVBOT=0.0,
+            DSOS=0.0,
             shape=shape,
         )
         self._WCI = wc.sum(dim=0)
@@ -435,6 +438,21 @@ class WaterBalanceLayered(SimulationObject):
         rates.DRAINT = rain
         self._RINold = rates.RIN
 
+        # Days since oxygen stress. A rooted layer at or above the air-filled
+        # limit counts. The counter climbs to 4 and returns to zero on a day
+        # without that condition. Evapotranspiration reads the state, which
+        # still holds yesterday's value while this rate is being computed.
+        oxygen = torch.zeros_like(states.DSOS, dtype=torch.bool)
+        if "TRALY" in kiosk:
+            for i, layer in enumerate(profile):
+                air_limit = layer.SM0 - layer.CRAIRC
+                rooted = layer.Wtop > 0
+                oxygen = oxygen | ((states.SM[i] >= air_limit) & rooted)
+        increase = torch.where(
+            states.DSOS < 4, torch.ones_like(states.DSOS), torch.zeros_like(states.DSOS)
+        )
+        rates.RDSOS = torch.where(oxygen, increase, -states.DSOS)
+
     def integrate(self, day: datetime.date, delt=1.0):
         """Update layer moisture and the profile water totals."""
         states = self.states
@@ -490,6 +508,7 @@ class WaterBalanceLayered(SimulationObject):
         # Rooting depth for which these layer contents were determined.
         self._RDold = rooting_depth
         states.SM_MEAN = states.W / torch.clamp(rooting_depth, min=1e-6)
+        states.DSOS = states.DSOS + rates.RDSOS * delt
 
     def finalize(self, day: datetime.date):
         """Check that the free-drainage water balance closes.
