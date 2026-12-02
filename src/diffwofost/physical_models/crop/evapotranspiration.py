@@ -4,18 +4,18 @@ from pcse.base import SimulationObject
 from pcse.base.parameter_providers import ParameterProvider
 from pcse.base.variablekiosk import VariableKiosk
 from pcse.traitlets import Any
-from pcse.traitlets import Bool
 from pcse.traitlets import Instance
 from diffwofost.physical_models.base import TensorParamTemplate
 from diffwofost.physical_models.base import TensorRatesTemplate
 from diffwofost.physical_models.base import TensorStatesTemplate
 from diffwofost.physical_models.config import ComputeConfig
+from diffwofost.physical_models.kernels import kernel
 from diffwofost.physical_models.traitlets import Tensor
 from diffwofost.physical_models.utils import AfgenTrait
 from diffwofost.physical_models.utils import _broadcast_to
 
 
-def _stack_layer_property(values, dtype, device) -> torch.Tensor:
+def _stack_layer_property(soil_properties, soil_profile, dtype, device) -> torch.Tensor:
     """Stack per-layer soil properties without dropping autograd history.
 
     Each layer property must be a Python number or a single-element tensor
@@ -23,12 +23,39 @@ def _stack_layer_property(values, dtype, device) -> torch.Tensor:
     value already requires grad; ``stack`` of ``.to()`` tensors keeps it.
     """
     columns = []
-    for value in values:
+    for layer in soil_profile:
+        value = getattr(layer, soil_properties)
         if isinstance(value, torch.Tensor):
             columns.append(value.to(dtype=dtype, device=device).reshape(()))
         else:
             columns.append(torch.tensor(value, dtype=dtype, device=device))
     return torch.stack(columns)
+
+
+def _stack_layers(sm_layers, n_layers, params_shape, dtype, device) -> torch.Tensor:
+    """Stack layered soil moisture to shape (n_layers, *params_shape).
+
+    The value can be a tensor, a sequence of per-layer values, or a sequence of
+    scalars. Raises when the number of layers does not match the soil profile.
+    """
+    if not isinstance(sm_layers, torch.Tensor | list | tuple):
+        sm_layers = torch.as_tensor(sm_layers, dtype=dtype, device=device)
+        if sm_layers.dim() == 1:
+            sm_layers = list(sm_layers)  # per-layer scalars
+
+    if isinstance(sm_layers, list | tuple):
+        stacked = torch.stack(
+            [_broadcast_to(sm_i, params_shape, dtype=dtype, device=device) for sm_i in sm_layers],
+            dim=0,
+        )
+    else:
+        stacked = sm_layers.to(dtype=dtype, device=device)
+
+    if stacked.shape[0] != n_layers:
+        raise ValueError(
+            f"Layered evapotranspiration expects SM with {n_layers} layers, got {stacked.shape[0]}."
+        )
+    return stacked
 
 
 def SWEAF(ET0: torch.Tensor, DEPNR: torch.Tensor) -> torch.Tensor:
@@ -166,8 +193,8 @@ class _BaseEvapotranspiration(SimulationObject):
         EVSMX = Tensor(0.0)
         TRAMX = Tensor(0.0)
         TRA = Tensor(0.0)
-        IDOS = Bool(False)
-        IDWS = Bool(False)
+        IDOS = Tensor(False, dtype=torch.bool)
+        IDWS = Tensor(False, dtype=torch.bool)
         RFWS = Tensor(0.0)
         RFOS = Tensor(0.0)
         RFTRA = Tensor(0.0)
@@ -226,85 +253,104 @@ class _BaseEvapotranspiration(SimulationObject):
 class _BaseEvapotranspirationNonLayered(_BaseEvapotranspiration):
     """Shared implementation for non-layered evapotranspiration."""
 
-    def _rf_tramx_co2(self, drv: dict, et0: torch.Tensor) -> torch.Tensor:
+    def _rf_tramx_co2(self, drv: dict, et0: torch.Tensor) -> torch.Tensor | float:
         """Return CO2 reduction factor for TRAMX (no CO2 effect in base implementation)."""
-        return torch.ones_like(et0)
+        return 1.0
 
     def calc_rates(self, day: datetime.date, drv: dict):
         p = self.params
         r = self.rates
         k = self.kiosk
 
-        lai = k["LAI"]
-        sm = k["SM"]
-        # [!] DVS needs to be broadcasted explicetly because it is used
-        # in torch.where and the kiosk does not format it correctly
-        # TODO see #22
         dvs = _broadcast_to(k["DVS"], self.params_shape, dtype=self.dtype, device=self.device)
-
         et0 = torch.as_tensor(drv["ET0"])
         e0 = torch.as_tensor(drv["E0"])
         es0 = torch.as_tensor(drv["ES0"])
+
+        # reduction factor for CO2 on TRAMX
         rf_tramx_co2 = self._rf_tramx_co2(drv, et0)
 
-        # If DVS < 0, the crop has not yet emerged, so we zero the rates using a mask
-        # A mask (1 if DVS >= 0, 0 if DVS < 0)
-        dvs_mask = (dvs >= 0.0).to(dtype=self.dtype)
+        dsos = k["DSOS"] if "DSOS" in k else None
+        # PCSE 6.1 publishes this counter as a Python int from the
+        # potential-production water balance.
+        if dsos is not None and not isinstance(dsos, torch.Tensor):
+            dsos = torch.as_tensor(dsos, dtype=self.dtype, device=self.device)
 
-        kglob = 0.75 * p.KDIFTB(dvs)
-        # crop specific correction on potential transpiration rate
-        et0_crop = torch.clamp(p.CFET * et0, min=0.0)
-        # maximum evaporation and transpiration rates
-        ekl = torch.exp(-kglob * lai)
-
-        r.EVWMX = dvs_mask * e0 * ekl
-        r.EVSMX = dvs_mask * torch.clamp(es0 * ekl, min=0.0)
-        r.TRAMX = dvs_mask * et0_crop * (1.0 - ekl) * rf_tramx_co2
-
-        # Critical soil moisture
-        swdep = SWEAF(et0_crop, p.DEPNR)
-        smcr = (1.0 - swdep) * (p.SMFCF - p.SMW) + p.SMW
-
-        # Reduction factor for transpiration in case of water shortage (RFWS)
-        denom = torch.where((smcr - p.SMW).abs() > self._epsilon, (smcr - p.SMW), self._epsilon)
-        r.RFWS = dvs_mask * torch.clamp((sm - p.SMW) / denom, min=0.0, max=1.0) + (1.0 - dvs_mask)
-
-        # reduction in transpiration in case of oxygen shortage (RFOS)
-        # for non-rice crops, and possibly deficient land drainage
-        r.RFOS = torch.ones_like(et0)
-        iairdu = p.IAIRDU
-        iox = p.IOX
-        mask_ox = (iairdu == 0) & (iox == 1)
-
-        if "DSOS" in k:
-            # PCSE 6.1 publishes this counter as a Python int from the
-            # potential-production water balance.
-            dsos = k["DSOS"]
-            if not isinstance(dsos, torch.Tensor):
-                dsos = torch.as_tensor(dsos, dtype=self.dtype, device=self.device)
-            else:
-                dsos = dsos.to(dtype=self.dtype, device=self.device)
-        else:
-            dsos = torch.zeros_like(dvs)
-
-        crairc = p.CRAIRC
-        sm0 = p.SM0
-        denom_ox = torch.where(crairc.abs() > self._epsilon, crairc, self._epsilon)
-        rfosmx = torch.clamp((sm0 - sm) / denom_ox, min=0.0, max=1.0)
-        # maximum reduction reached after 4 days
-        rfos = rfosmx + (1.0 - torch.clamp(dsos, max=4.0) / 4.0) * (1.0 - rfosmx)
-        r.RFOS = torch.where(mask_ox, rfos, r.RFOS)
-        # Pre-emergence: RFOS = 1.0
-        r.RFOS = dvs_mask * r.RFOS + (1.0 - dvs_mask)
-
-        # Transpiration rate multiplied with reduction factors for oxygen and water
-        r.RFTRA = r.RFOS * r.RFWS
-        r.TRA = r.TRAMX * r.RFTRA
+        (r.EVWMX, r.EVSMX, r.TRAMX, r.RFWS, r.RFOS, r.RFTRA, r.TRA) = _non_layered_rates(
+            dvs,
+            k["LAI"],
+            k["SM"],
+            dsos,
+            et0,
+            e0,
+            es0,
+            rf_tramx_co2,
+            p.KDIFTB,
+            p.CFET,
+            p.DEPNR,
+            p.SMFCF,
+            p.SMW,
+            p.IAIRDU,
+            p.IOX,
+            p.CRAIRC,
+            p.SM0,
+            self._epsilon,
+        )
 
         # Counting stress days
-        r.IDWS = bool(torch.any(r.RFWS < 1.0))
-        r.IDOS = bool(torch.any(r.RFOS < 1.0))
+        r.IDWS = r.RFWS < 1.0
+        r.IDOS = r.RFOS < 1.0
         return r.TRA, r.TRAMX
+
+
+@kernel
+def _non_layered_rates(
+    dvs, lai, sm, dsos, et0, e0, es0, rf_tramx_co2,
+    KDIFTB, CFET, DEPNR, SMFCF, SMW, IAIRDU, IOX, CRAIRC, SM0, epsilon,
+):  # fmt: skip
+    """Evapotranspiration rates, see `_BaseEvapotranspirationNonLayered.calc_rates`."""
+    # If DVS < 0, the crop has not yet emerged, so we zero the rates using a mask
+    # A mask (1 if DVS >= 0, 0 if DVS < 0)
+    dvs_mask = (dvs >= 0.0).to(dtype=dvs.dtype)
+
+    kglob = 0.75 * KDIFTB(dvs)
+    # crop specific correction on potential transpiration rate
+    et0_crop = torch.clamp(CFET * et0, min=0.0)
+
+    # maximum evaporation and transpiration rates
+    ekl = torch.exp(-kglob * lai)
+
+    EVWMX = dvs_mask * e0 * ekl
+    EVSMX = dvs_mask * torch.clamp(es0 * ekl, min=0.0)
+    TRAMX = dvs_mask * et0_crop * (1.0 - ekl) * rf_tramx_co2
+
+    # Critical soil moisture
+    swdep = SWEAF(et0_crop, DEPNR)
+    smcr = (1.0 - swdep) * (SMFCF - SMW) + SMW
+
+    # Reduction factor for transpiration in case of water shortage (RFWS)
+    denom = torch.where((smcr - SMW).abs() > epsilon, (smcr - SMW), epsilon)
+    RFWS = dvs_mask * torch.clamp((sm - SMW) / denom, min=0.0, max=1.0) + (1.0 - dvs_mask)
+
+    # reduction in transpiration in case of oxygen shortage (RFOS)
+    # for non-rice crops, and possibly deficient land drainage
+    mask_ox = (IAIRDU == 0) & (IOX == 1)
+    if dsos is None:
+        dsos = torch.zeros_like(dvs)
+    denom_ox = torch.where(CRAIRC.abs() > epsilon, CRAIRC, epsilon)
+    rfosmx = torch.clamp((SM0 - sm) / denom_ox, min=0.0, max=1.0)
+
+    # maximum reduction reached after 4 days
+    rfos = rfosmx + (1.0 - torch.clamp(dsos, max=4.0) / 4.0) * (1.0 - rfosmx)
+    RFOS = torch.where(mask_ox, rfos, torch.ones_like(et0))
+
+    # Pre-emergence: RFOS = 1.0
+    RFOS = dvs_mask * RFOS + (1.0 - dvs_mask)
+
+    # Transpiration rate multiplied with reduction factors for oxygen and water
+    RFTRA = RFOS * RFWS
+    TRA = TRAMX * RFTRA
+    return EVWMX, EVSMX, TRAMX, RFWS, RFOS, RFTRA, TRA
 
 
 class Evapotranspiration(_BaseEvapotranspirationNonLayered):
@@ -339,8 +385,8 @@ class Evapotranspiration(_BaseEvapotranspirationNonLayered):
     | EVSMX | Max evaporation rate from wet soil surface          | Y   | cm day⁻¹  |
     | TRAMX | Max transpiration rate from canopy                  | Y   | cm day⁻¹  |
     | TRA   | Actual transpiration rate from canopy               | Y   | cm day⁻¹  |
-    | IDOS  | Indicates oxygen stress on this day (True|False)    | N   | -         |
-    | IDWS  | Indicates water stress on this day (True|False)     | N   | -         |
+    | IDOS  | Oxygen stress on this day, per element (True|False) | N   | -         |
+    | IDWS  | Water stress on this day, per element (True|False)  | N   | -         |
     | RFWS  | Reduction factor for water stress                   | N   | -         |
     | RFOS  | Reduction factor for oxygen stress                  | N   | -         |
     | RFTRA | Combined reduction factor for transpiration         | Y   | -         |
@@ -449,8 +495,8 @@ class EvapotranspirationCO2(_BaseEvapotranspirationNonLayered):
     | EVSMX | Max evaporation rate from wet soil surface          | Y   | cm day⁻¹  |
     | TRAMX | Max transpiration rate from canopy (CO2-adjusted)   | Y   | cm day⁻¹  |
     | TRA   | Actual transpiration rate from canopy               | Y   | cm day⁻¹  |
-    | IDOS  | Indicates oxygen stress on this day (True|False)    | N   | -         |
-    | IDWS  | Indicates water stress on this day (True|False)     | N   | -         |
+    | IDOS  | Oxygen stress on this day, per element (True|False) | N   | -         |
+    | IDWS  | Water stress on this day, per element (True|False)  | N   | -         |
     | RFWS  | Reduction factor for water stress                   | Y   | -         |
     | RFOS  | Reduction factor for oxygen stress                  | Y  | -         |
     | RFTRA | Combined reduction factor for transpiration         | Y   | -         |
@@ -572,8 +618,8 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
     | EVSMX | Max evaporation rate from wet soil surface          | Y   | cm day⁻¹  |
     | TRAMX | Max transpiration rate from canopy (CO2-adjusted)   | Y   | cm day⁻¹  |
     | TRA   | Actual canopy transpiration (sum over layers)       | Y   | cm day⁻¹  |
-    | IDOS  | Indicates oxygen stress on this day (True|False)    | N   | -         |
-    | IDWS  | Indicates water stress on this day (True|False)     | N   | -         |
+    | IDOS  | Oxygen stress on this day, per element (True|False) | N   | -         |
+    | IDWS  | Water stress on this day, per element (True|False)  | N   | -         |
     | TRALY | Transpiration per soil layer                        | Y   | cm day⁻¹  |
     | RFWS  | Water-stress reduction per layer                    | Y   | -         |
     | RFOS  | Oxygen-stress reduction per layer                   | Y   | -         |
@@ -624,8 +670,8 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
         TRAMX = Tensor(0)
         TRA = Tensor(0)
         TRALY = Tensor(0)
-        IDOS = Bool(False)
-        IDWS = Bool(False)
+        IDOS = Tensor(False, dtype=torch.bool)
+        IDWS = Tensor(False, dtype=torch.bool)
         RFWS = Tensor(0)
         RFOS = Tensor(0)
         RFTRALY = Tensor(0)
@@ -644,7 +690,7 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
     ) -> None:
         """Initialize the layered-soil CO2-aware evapotranspiration module.
 
-        Sets up layer-specific soil parameters and internal oxygen stress tracking.
+        Sets up layer-specific soil parameters. Oxygen stress reads the water-balance counter.
 
         Args:
             day (datetime.date): The starting date of the simulation.
@@ -669,21 +715,16 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
         # autograd history when a layer property is already a tensor.
         n_layers = len(self.soil_profile)
         self._n_layers = n_layers
-        self._layer_smw = _stack_layer_property(
-            [layer.SMW for layer in self.soil_profile], self.dtype, self.device
-        )
+        self._layer_smw = _stack_layer_property("SMW", self.soil_profile, self.dtype, self.device)
         self._layer_smfcf = _stack_layer_property(
-            [layer.SMFCF for layer in self.soil_profile], self.dtype, self.device
+            "SMFCF", self.soil_profile, self.dtype, self.device
         )
-        self._layer_sm0 = _stack_layer_property(
-            [layer.SM0 for layer in self.soil_profile], self.dtype, self.device
-        )
+        self._layer_sm0 = _stack_layer_property("SM0", self.soil_profile, self.dtype, self.device)
         self._layer_crairc = _stack_layer_property(
-            [layer.CRAIRC for layer in self.soil_profile], self.dtype, self.device
+            "CRAIRC", self.soil_profile, self.dtype, self.device
         )
-        thicknesses = _stack_layer_property(
-            [layer.Thickness for layer in self.soil_profile], self.dtype, self.device
-        )
+        thicknesses = _stack_layer_property("Thickness", self.soil_profile, self.dtype, self.device)
+
         self._layer_depth_hi = torch.cumsum(thicknesses, dim=0)
         self._layer_depth_lo = self._layer_depth_hi - thicknesses
 
@@ -704,155 +745,62 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
         p = self.params
         r = self.rates
         k = self.kiosk
+        params_shape = self.params_shape
 
-        dvs = k["DVS"]
-        lai = k["LAI"]
-        rd = k["RD"]
-
-        n_layers = self._n_layers
-
-        et0 = torch.as_tensor(drv["ET0"])
-        e0 = torch.as_tensor(drv["E0"])
-        es0 = torch.as_tensor(drv["ES0"])
+        dvs = _broadcast_to(k["DVS"], self.params_shape, dtype=self.dtype, device=self.device)
 
         # reduction factor for CO2 on TRAMX
+        et0 = torch.as_tensor(drv["ET0"])
         rf_tramx_co2 = self._rf_tramx_co2(drv, et0)
 
-        # If DVS < 0, the crop has not yet emerged, so we zero the rates using a mask
-        # A mask (1 if DVS >= 0, 0 if DVS < 0)
-        dvs_mask = (dvs >= 0.0).to(dtype=self.dtype)
-        # Layered mask: (n_layers, *params_shape)
-        dvs_mask_layers = dvs_mask.unsqueeze(0).expand(n_layers, *self.params_shape)
-
-        # crop specific correction on potential transpiration rate
-        et0_crop = torch.clamp(p.CFET * et0, min=0.0)
-        # maximum evaporation and transpiration rates
-        kglob = 0.75 * p.KDIFTB(dvs)
-        ekl = torch.exp(-kglob * lai)
-        r.EVWMX = dvs_mask * e0 * ekl
-        r.EVSMX = dvs_mask * torch.clamp(es0 * ekl, min=0.0)
-        r.TRAMX = dvs_mask * et0_crop * (1.0 - ekl) * rf_tramx_co2
-
-        # Critical soil moisture
-        swdep = SWEAF(et0_crop, p.DEPNR)
-
-        # Layered soil moisture can be provided as:
-        # - torch.Tensor with shape (n_layers, *params_shape)
-        # - list/tuple of length n_layers, each element scalar or tensor
-        sm_layers = k["SM"]
-        if isinstance(sm_layers, torch.Tensor):
-            sm_layers_t = sm_layers.to(dtype=self.dtype, device=self.device)
-        elif isinstance(sm_layers, (list, tuple)):
-            if len(sm_layers) != n_layers:
-                raise ValueError(
-                    "Layered evapotranspiration expects SM with "
-                    + f"{n_layers} layers, got {len(sm_layers)}."
-                )
-            sm_layers_t = torch.stack(
-                [
-                    _broadcast_to(sm_i, self.params_shape, dtype=self.dtype, device=self.device)
-                    for sm_i in sm_layers
-                ],
-                dim=0,
-            )
+        # Normalise the layered soil moisture outside the kernel: the layer-count
+        # check raises, which cannot be part of a compiled graph.
+        sm_layers = _stack_layers(k["SM"], self._n_layers, params_shape, self.dtype, self.device)
+        dsos = k["DSOS"] if "DSOS" in k else 0
+        if not isinstance(dsos, torch.Tensor):
+            dsos = torch.as_tensor(dsos, dtype=self.dtype, device=self.device)
         else:
-            sm_layers_t = torch.as_tensor(sm_layers, dtype=self.dtype, device=self.device)
-            if sm_layers_t.dim() == 1:
-                # Interpret as per-layer scalars
-                if sm_layers_t.shape[0] != n_layers:
-                    raise ValueError(
-                        "Layered evapotranspiration expects SM with "
-                        + f"{n_layers} layers, got {sm_layers_t.shape[0]}."
-                    )
-                sm_layers_t = torch.stack(
-                    [
-                        _broadcast_to(
-                            sm_layers_t[i], self.params_shape, dtype=self.dtype, device=self.device
-                        )
-                        for i in range(n_layers)
-                    ],
-                    dim=0,
-                )
+            dsos = dsos.to(dtype=self.dtype, device=self.device)
 
-        if sm_layers_t.shape[0] != n_layers:
-            raise ValueError(
-                "Layered evapotranspiration expects SM first dim to be "
-                + f"{n_layers}, got {sm_layers_t.shape[0]}."
-            )
-
-        # Reshape pre-stacked layer properties for broadcasting against
-        # (n_layers, *params_shape) tensors: (n_layers,) → (n_layers, 1, 1, ...)
-        ndim = len(self.params_shape)
-        expand = (-1,) + (1,) * ndim
-        layer_smw = self._layer_smw.view(expand)
-        layer_smfcf = self._layer_smfcf.view(expand)
-        depth_lo = self._layer_depth_lo.view(expand)
-        depth_hi = self._layer_depth_hi.view(expand)
-
-        # Vectorised RFWS across all layers: (n_layers, *params_shape)
-        smcr = (1.0 - swdep) * (layer_smfcf - layer_smw) + layer_smw
-        denom = torch.where(
-            (smcr - layer_smw).abs() > self._epsilon, smcr - layer_smw, self._epsilon
+        (
+            r.EVWMX,
+            r.EVSMX,
+            r.TRAMX,
+            r.RFTRA,
+            r.TRA,
+            r.TRALY,
+            r.RFWS,
+            r.RFOS,
+        ) = _layered_rates(
+            dvs,
+            p.IAIRDU,
+            p.IOX,
+            p.OMEGAC,
+            k["RD"],
+            self._n_layers,
+            sm_layers,
+            dsos,
+            self._layer_smw,
+            self._layer_smfcf,
+            self._layer_depth_lo,
+            self._layer_depth_hi,
+            self._layer_sm0,
+            self._layer_crairc,
+            params_shape,
+            k["LAI"],
+            et0,
+            torch.as_tensor(drv["E0"]),
+            torch.as_tensor(drv["ES0"]),
+            rf_tramx_co2,
+            p.CFET,
+            p.DEPNR,
+            p.KDIFTB,
+            self._epsilon,
         )
-        # Reduction factor for transpiration in case of water shortage (RFWS)
-        r.RFWS = dvs_mask_layers * torch.clamp(
-            (sm_layers_t - layer_smw) / denom, min=0.0, max=1.0
-        ) + (1.0 - dvs_mask_layers)
-
-        # Vectorised root fraction across all layers: (n_layers, *params_shape)
-        root_len = torch.clamp(torch.minimum(rd, depth_hi) - depth_lo, min=0.0)
-        root_fraction = torch.where(rd > self._epsilon, root_len / rd, 0.0)
-
-        # Oxygen stress uses the profile counter from the layered water balance.
-        # The reduction applies to non-rice crops without air ducts.
-        r.RFOS = torch.ones_like(r.RFWS)
-        mask_ox = (p.IAIRDU == 0) & (p.IOX == 1)
-        if bool(torch.any(mask_ox)):
-            layer_sm0 = self._layer_sm0.view(expand)
-            layer_crairc = self._layer_crairc.view(expand)
-            denom_ox = torch.where(
-                layer_crairc.abs() > self._epsilon, layer_crairc, self._epsilon
-            )
-            rfosmx = torch.clamp((layer_sm0 - sm_layers_t) / denom_ox, min=0.0, max=1.0)
-            dsos = k["DSOS"] if "DSOS" in k else 0
-            if not isinstance(dsos, torch.Tensor):
-                dsos = torch.as_tensor(dsos, dtype=self.dtype, device=self.device)
-            else:
-                dsos = dsos.to(dtype=self.dtype, device=self.device)
-            while dsos.dim() < sm_layers_t.dim():
-                dsos = dsos.unsqueeze(0)
-            rfos = rfosmx + (1.0 - torch.clamp(dsos, max=4.0) / 4.0) * (1.0 - rfosmx)
-            ox = mask_ox
-            while ox.dim() < rfos.dim():
-                ox = ox.unsqueeze(0)
-            r.RFOS = torch.where(ox, rfos, r.RFOS)
-
-        # Uptake before compensation. Oxygen stress is applied with the
-        # compensation step, matching PCSE 6.1.
-        traly = r.TRAMX * r.RFWS * root_fraction
-        tra = traly.sum(dim=0)
-        tramx = torch.clamp(r.TRAMX, min=self._epsilon)
-        rftra = torch.where(r.TRAMX > self._epsilon, tra / tramx, torch.ones_like(tra))
-        compensate = torch.minimum(
-            1.0 / torch.clamp(rftra, min=self._epsilon), 1.0 / p.OMEGAC
-        )
-        demand = r.RFOS * traly * compensate
-        thickness = (self._layer_depth_hi - self._layer_depth_lo).view(expand)
-        available = (sm_layers_t - layer_smw) * thickness
-        capped = torch.where(demand <= available, demand, available)
-        no_transpiration = tra == 0
-        while no_transpiration.dim() < capped.dim():
-            no_transpiration = no_transpiration.unsqueeze(0)
-        r.TRALY = torch.where(no_transpiration, torch.zeros_like(capped), capped)
-        r.TRA = r.TRALY.sum(dim=0)
-        r.RFTRA = torch.where(r.TRAMX > self._epsilon, r.TRA / tramx, torch.ones_like(r.TRA))
-
-        # Pre-emergence: RFOS = 1.0
-        r.RFOS = dvs_mask_layers * r.RFOS + (1.0 - dvs_mask_layers)
 
         # Counting stress days
-        r.IDWS = bool(torch.any(r.RFWS < 1.0))
-        r.IDOS = bool(torch.any(r.RFOS < 1.0))
+        r.IDWS = r.RFWS < 1.0
+        r.IDOS = r.RFOS < 1.0
         return r.TRA, r.TRAMX
 
     def __call__(self, day: datetime.date, drv: dict):
@@ -865,3 +813,105 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
         rfos_stress = (self.rates.RFOS < 1.0).any(dim=0).to(dtype=self.dtype)
         self._IDWST = self._IDWST + rfws_stress
         self._IDOST = self._IDOST + rfos_stress
+
+
+@kernel
+def _layered_rates(
+    dvs,
+    IAIRDU,
+    IOX,
+    OMEGAC,
+    rd,
+    n_layers,
+    sm_layers,
+    dsos,
+    _layer_smw,
+    _layer_smfcf,
+    _layer_depth_lo,
+    _layer_depth_hi,
+    _layer_sm0,
+    _layer_crairc,
+    params_shape,
+    lai,
+    et0,
+    e0,
+    es0,
+    rf_tramx_co2,
+    CFET,
+    DEPNR,
+    KDIFTB,
+    _epsilon,
+):  # fmt: skip
+    # If DVS < 0, the crop has not yet emerged, so we zero the rates using a mask
+    # A mask (1 if DVS >= 0, 0 if DVS < 0)
+    dvs_mask = (dvs >= 0.0).to(dtype=dvs.dtype)
+
+    # Layered mask: (n_layers, *params_shape)
+    dvs_mask_layers = dvs_mask.unsqueeze(0).expand(n_layers, *params_shape)
+
+    # crop specific correction on potential transpiration rate
+    et0_crop = torch.clamp(CFET * et0, min=0.0)
+
+    # maximum evaporation and transpiration rates
+    kglob = 0.75 * KDIFTB(dvs)
+    ekl = torch.exp(-kglob * lai)
+    EVWMX = dvs_mask * e0 * ekl
+    EVSMX = dvs_mask * torch.clamp(es0 * ekl, min=0.0)
+    TRAMX = dvs_mask * et0_crop * (1.0 - ekl) * rf_tramx_co2
+
+    # Critical soil moisture
+    swdep = SWEAF(et0_crop, DEPNR)
+
+    # Reshape pre-stacked layer properties for broadcasting against
+    # (n_layers, *params_shape) tensors: (n_layers,) → (n_layers, 1, 1, ...)
+    ndim = len(params_shape)
+    expand = (-1,) + (1,) * ndim
+    layer_smw = _layer_smw.view(expand)
+    layer_smfcf = _layer_smfcf.view(expand)
+    depth_lo = _layer_depth_lo.view(expand)
+    depth_hi = _layer_depth_hi.view(expand)
+
+    # Vectorised RFWS across all layers: (n_layers, *params_shape)
+    smcr = (1.0 - swdep) * (layer_smfcf - layer_smw) + layer_smw
+    denom = torch.where((smcr - layer_smw).abs() > _epsilon, smcr - layer_smw, _epsilon)
+
+    # Reduction factor for transpiration in case of water shortage (RFWS)
+    RFWS = dvs_mask_layers * torch.clamp((sm_layers - layer_smw) / denom, min=0.0, max=1.0) + (
+        1.0 - dvs_mask_layers
+    )
+
+    # Vectorised root fraction across all layers: (n_layers, *params_shape)
+    root_len = torch.clamp(torch.minimum(rd, depth_hi) - depth_lo, min=0.0)
+    root_fraction = torch.where(rd > _epsilon, root_len / rd, 0.0)
+
+    # Oxygen stress uses the profile counter from the layered water balance. The
+    # same value applies to every layer. The reduction is for non-rice crops
+    # without air ducts. torch.where keeps the switch inside the compiled graph.
+    layer_sm0 = _layer_sm0.view(expand)
+    layer_crairc = _layer_crairc.view(expand)
+    denom_ox = torch.where(layer_crairc.abs() > _epsilon, layer_crairc, _epsilon)
+    rfosmx = torch.clamp((layer_sm0 - sm_layers) / denom_ox, min=0.0, max=1.0)
+    dsos = dsos.reshape((1,) * (sm_layers.ndim - dsos.ndim) + tuple(dsos.shape))
+    rfos = rfosmx + (1.0 - torch.clamp(dsos, max=4.0) / 4.0) * (1.0 - rfosmx)
+    mask_ox = (IAIRDU == 0) & (IOX == 1)
+    mask_ox = mask_ox.reshape((1,) * (sm_layers.ndim - mask_ox.ndim) + tuple(mask_ox.shape))
+    RFOS = torch.where(mask_ox, rfos, torch.ones_like(rfos))
+
+    # Uptake before compensation. Oxygen stress is applied with the compensation
+    # step, matching PCSE 6.1.
+    uptake = TRAMX * RFWS * root_fraction
+    tra = uptake.sum(dim=0)
+    tramx = torch.clamp(TRAMX, min=_epsilon)
+    rftra = torch.where(TRAMX > _epsilon, tra / tramx, torch.ones_like(tra))
+    compensate = torch.minimum(1.0 / torch.clamp(rftra, min=_epsilon), 1.0 / OMEGAC)
+    demand = RFOS * uptake * compensate
+    available = (sm_layers - layer_smw) * (depth_hi - depth_lo)
+    capped = torch.where(demand <= available, demand, available)
+    inactive = (tra == 0).reshape((1,) + tuple(tra.shape))
+    TRALY = torch.where(inactive, torch.zeros_like(capped), capped)
+    TRA = TRALY.sum(dim=0)
+    RFTRA = torch.where(TRAMX > _epsilon, TRA / tramx, torch.ones_like(TRA))
+
+    # Pre-emergence: RFOS = 1.0
+    RFOS = dvs_mask_layers * RFOS + (1.0 - dvs_mask_layers)
+    return EVWMX, EVSMX, TRAMX, RFTRA, TRA, TRALY, RFWS, RFOS
