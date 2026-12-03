@@ -106,7 +106,11 @@ def _example_soil():
 
 
 def _agro(
-    timed_events="null", calendar="CropCalendar", end_days=300, extra="", fallow_after=False
+    timed_events="null",
+    calendar="CropCalendar",
+    end_days=300,
+    extra="",
+    fallow_after=False,
 ):
     """Campaign covering the weather series. ``timed_events`` is a YAML fragment.
 
@@ -675,6 +679,82 @@ def test_crop_residues_conserve_nitrogen_and_match_pcse_biomass():
     assert not _close(added, pcse_total, tol=1e-2)
     pcse_norg = _scalar(_day(reference, incorporated), "NORGT")
     assert not _close(_scalar(residue_pools, "NORGT"), pcse_norg)
+
+
+def test_full_shoot_harvest_keeps_finite_nitrogen_gradients():
+    """Harvesting every shoot leaves a finite gradient on the soil nitrogen.
+
+    The leftover shoot nitrogen is zero, so the C:N ratio must not divide by
+    that zero. The forward value was already finite; the backward pass is not.
+    """
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    extra = """
+        frac_LV_harvested: 1.0
+        frac_ST_harvested: 1.0
+        frac_SO_harvested: 1.0
+        ploughing_depth: 25"""
+    campaign = dict(
+        n_days=_SHORT_RUN,
+        calendar="CropCalendarWithCropResidues",
+        end_days=20,
+        extra=extra,
+        fallow_after=True,
+    )
+    crop, soil, site, _ignored = _providers()
+    baseline = ParameterProvider(cropdata=crop, soildata=soil, sitedata=site)
+    baseline.set_active_crop(_CROP_NAME, _VARIETY_NAME, "sowing", "harvest")
+    learned = {
+        name: torch.nn.Parameter(torch.tensor(float(baseline[name]), dtype=torch.float64))
+        for name in ("CVL", "SPAN")
+    }
+    start, _end = _period(_SHORT_RUN)
+    incorporated = start + dt.timedelta(days=21)
+    output = _run_diff(learned, output_vars=["NORGT"], **campaign)
+    loss = _day(output, incorporated)["NORGT"].sum()
+    gradients = torch.autograd.grad(loss, list(learned.values()))
+    assert torch.isfinite(loss)
+    for name, gradient in zip(("CVL", "SPAN"), gradients, strict=True):
+        assert torch.isfinite(gradient).all(), name
+
+
+def test_batch_as_wide_as_the_profile_matches_scalar_runs():
+    """Six runs on the six-layer profile keep a batch axis through deposition and harvest.
+
+    Deposition uses the mineral pools built at initialisation. Residues append
+    a row at harvest. Both used to treat a layer axis of that same length as
+    the batch.
+    """
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    n_layers = len(_example_soil()["SoilProfileDescription"]["SoilLayers"])
+    crop, soil, site, _ignored = _providers()
+    baseline = ParameterProvider(cropdata=crop, soildata=soil, sitedata=site)
+    baseline.set_active_crop(_CROP_NAME, _VARIETY_NAME, "sowing", "harvest")
+    knit = float(baseline["KNIT_REF"])
+    factors = torch.linspace(0.5, 1.5, n_layers, dtype=torch.float64)
+    campaign = dict(
+        n_days=8,
+        calendar="CropCalendarWithCropResidues",
+        end_days=5,
+        extra=_RESIDUE_EXTRA,
+        fallow_after=True,
+    )
+    scalars = [
+        _run_diff(
+            {"KNIT_REF": torch.tensor(knit * float(factor), dtype=torch.float64)},
+            output_vars=["NH4", "NORGT"],
+            **campaign,
+        )
+        for factor in factors
+    ]
+    batch = _run_diff(
+        {"KNIT_REF": knit * factors},
+        output_vars=["NH4", "NORGT"],
+        **campaign,
+    )
+    for index, scalar in enumerate(scalars):
+        _assert_series(_batch_member(batch, index), scalar, names=["NH4", "NORGT"])
 
 
 def test_batched_residues_match_scalar_runs():

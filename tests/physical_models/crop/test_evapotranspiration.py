@@ -755,14 +755,22 @@ class TestEvapotranspirationVariants:
         assert module.rates.RFOS.tolist() == pytest.approx(rfosmx)
 
     def test_missing_omegac_defaults_to_one(self, device):
-        """A wheat file without OMEGAC still builds, with no extra compensation."""
+        """A wheat file without OMEGAC still builds, with no extra compensation.
+
+        The default stays on the module. A later crop value on the same
+        provider is what the next module reads.
+        """
+        dtype = torch.float64
         pars = _minimal_parvalues(
             device, include_co2=True, include_layers=True, include_omegac=False
         )
         module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), VariableKiosk(), pars)
-        assert torch.allclose(
-            module.params.OMEGAC, torch.tensor(1.0, dtype=torch.float64, device=device)
-        )
+        assert torch.allclose(module.params.OMEGAC, torch.tensor(1.0, dtype=dtype, device=device))
+        assert "OMEGAC" not in pars
+
+        pars._cropdata["OMEGAC"] = torch.tensor(0.6, dtype=dtype, device=device)
+        later = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), VariableKiosk(), pars)
+        assert torch.allclose(later.params.OMEGAC, torch.tensor(0.6, dtype=dtype, device=device))
 
     def test_layer_below_wilting_point_does_not_transpire(self, device):
         """Uptake from a dry layer is zero rather than its negative availability."""

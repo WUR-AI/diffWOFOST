@@ -573,6 +573,26 @@ class EvapotranspirationCO2(_BaseEvapotranspirationNonLayered):
         return self.params.CO2TRATB(co2)
 
 
+class _DefaultParameters:
+    """Parameter view that fills missing names without storing an override.
+
+    ``ParameterProvider.set_override`` would stay on the shared provider and
+    hide a value that a later crop defines in its own data.
+    """
+
+    def __init__(self, provider, defaults):
+        self._provider = provider
+        self._defaults = defaults
+
+    def __contains__(self, key):
+        return key in self._provider or key in self._defaults
+
+    def __getitem__(self, key):
+        if key in self._provider:
+            return self._provider[key]
+        return self._defaults[key]
+
+
 class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
     """Layered-soil evapotranspiration with CO2 effect on TRAMX.
 
@@ -650,8 +670,9 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
     ``DEPNR < 3`` uses the straight-through estimator in ``SWEAF``. ``IAIRDU`` and
     ``IOX`` are switches. Oxygen stress uses the water balance ``DSOS`` counter.
     ``OMEGAC`` limits how far uptake in wet layers can replace a dry layer.
-    A crop file that does not define ``OMEGAC`` gets ``1.0``, so the compensation
-    multiplier stays at one. A layer drier than wilting point contributes no
+    A crop file that does not define ``OMEGAC`` gets ``1.0`` on this module only,
+    so the compensation multiplier stays at one and a later crop can still
+    supply its own value. A layer drier than wilting point contributes no
     uptake: PCSE 6.1 can return that layer's negative availability as
     transpiration, and this module floors the available water at zero.
     """
@@ -707,14 +728,26 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
             shape (tuple | torch.Size | None): Target shape for the states and rates.
         """
         # The published wheat files predate this parameter. 1.0 leaves the
-        # compensation multiplier at one, which is no extra uptake.
+        # compensation multiplier at one, which is no extra uptake. The default
+        # is visible only while this module reads its parameters: writing it
+        # into the provider would hide a later crop's own value.
+        parameters = parvalues
         if "OMEGAC" not in parvalues:
-            parvalues.set_override("OMEGAC", 1.0, check=False)
+            parameters = _DefaultParameters(
+                parvalues,
+                {
+                    "OMEGAC": torch.tensor(
+                        1.0,
+                        dtype=ComputeConfig.get_dtype(),
+                        device=ComputeConfig.get_device(),
+                    )
+                },
+            )
         self.soil_profile = parvalues["soil_profile"]
         self._initialize_base(
             day,
             kiosk,
-            parvalues,
+            parameters,
             publish_rates=["EVWMX", "EVSMX", "TRAMX", "TRA", "TRALY", "RFTRA"],
             shape=shape,
         )

@@ -274,12 +274,12 @@ class SNOMIN(SimulationObject):
         # such as A0SOM already carry the batch axis.
         batch = tuple(params.shape)
         self._batch_ndim = len(batch)
-        age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch)
-        orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch)
-        corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch)
-        norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch)
-        nh4 = _with_batch(nh4, batch)
-        no3 = _with_batch(no3, batch)
+        age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        nh4 = _with_batch(nh4, batch, soil_ndim=1)
+        no3 = _with_batch(no3, batch, soil_ndim=1)
 
         zeros = params.A0SOM.new_zeros(params.shape)
         self.states = self.StateVariables(
@@ -597,8 +597,8 @@ class SNOMIN(SimulationObject):
         )
         # Mineral rates are one pool per layer. A later amendment on the same
         # day adds to them; replacing the tensor would drop an earlier event.
-        self._RNH4AM = self._RNH4AM + _with_batch(nh4_am, batch) * _M2_TO_HA
-        self._RNO3AM = self._RNO3AM + _with_batch(no3_am, batch) * _M2_TO_HA
+        self._RNH4AM = self._RNH4AM + _with_batch(nh4_am, batch, soil_ndim=1) * _M2_TO_HA
+        self._RNO3AM = self._RNO3AM + _with_batch(no3_am, batch, soil_ndim=1) * _M2_TO_HA
 
     def _apply_crop_residues(
         self, frac_LV_harvested, frac_ST_harvested, frac_SO_harvested, ploughing_depth
@@ -746,25 +746,40 @@ def _residue_cn_ratio(biomass: torch.Tensor, nitrogen: torch.Tensor) -> torch.Te
 
     A zero nitrogen amount gives a zero ratio. ``_application_organic`` then
     adds no organic nitrogen, instead of inventing a minimum of 0.001 kg/ha.
+    The division uses a substitute denominator on that branch: ``torch.where``
+    still evaluates it, and dividing by zero would put NaNs into the backward
+    pass even though the forward value stays finite.
     """
     carbon = biomass * _OM_TO_C
-    return torch.where(nitrogen > 0, carbon / nitrogen, torch.zeros_like(carbon))
+    present = nitrogen > 0
+    denominator = torch.where(present, nitrogen, torch.ones_like(nitrogen))
+    return torch.where(present, carbon / denominator, torch.zeros_like(carbon))
 
 
 def _per_layer(value: torch.Tensor, n_layers: int, batch: tuple) -> torch.Tensor:
     """Broadcast a scalar or a batch of values to ``(n_layers, *batch)``."""
-    value = _with_batch(value, batch)
+    value = _with_batch(value, batch, soil_ndim=0)
     return value.reshape((1, *batch)).expand((n_layers, *batch)).clone()
 
 
 def _amendment_row(per_layer: torch.Tensor, batch: tuple) -> torch.Tensor:
     """Add the amendment axis: ``(n_layers, *batch)`` becomes ``(1, n_layers, *batch)``."""
-    return _with_batch(per_layer, batch).unsqueeze(0)
+    return _with_batch(per_layer, batch, soil_ndim=1).unsqueeze(0)
 
 
-def _with_batch(value: torch.Tensor, batch: tuple) -> torch.Tensor:
-    """Repeat a per-layer tensor along a trailing batch axis."""
-    if not batch or value.shape[-len(batch) :] == batch:
+def _with_batch(value: torch.Tensor, batch: tuple, soil_ndim: int) -> torch.Tensor:
+    """Repeat ``value`` along a trailing batch axis.
+
+    ``soil_ndim`` is the rank in front of the batch: none for one value per
+    member, one for a layer axis, two for an amendment axis plus a layer axis.
+    The batch is already present only when the rank is that soil rank plus the
+    batch rank. A layer axis whose length equals the batch size then stays a
+    layer axis, instead of being read as the batch.
+    """
+    if not batch:
+        return value
+    batched_rank = soil_ndim + len(batch)
+    if value.dim() == batched_rank and value.shape[-len(batch) :] == batch:
         return value
     target = value.shape + batch
     expanded = value
