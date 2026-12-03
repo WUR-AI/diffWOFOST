@@ -105,10 +105,33 @@ def _example_soil():
     return {"RDMSOL": float(rootable), "SoilProfileDescription": profile}
 
 
-def _agro(timed_events="null", calendar="CropCalendar", end_days=300, extra=""):
-    """Campaign covering the weather series. ``timed_events`` is a YAML fragment."""
-    start, _end = _period()
+def _agro(
+    timed_events="null", calendar="CropCalendar", end_days=300, extra="", fallow_after=False
+):
+    """Campaign covering the weather series. ``timed_events`` is a YAML fragment.
+
+    ``fallow_after`` keeps the run going after harvest. A fallow campaign on
+    the next day stops the agromanager from terminating when the crop
+    finishes, and a trailing empty campaign after the weather series sets the
+    timer end. Residue rates are integrated on the day after harvest, so the
+    run has to reach that day.
+    """
+    start, weather_end = _period()
     harvest = start + dt.timedelta(days=end_days)
+    fallow = ""
+    if fallow_after:
+        fallow_day = harvest + dt.timedelta(days=1)
+        trailer = weather_end + dt.timedelta(days=1)
+        fallow = f"""
+- {fallow_day.isoformat()}:
+    CropCalendar: null
+    TimedEvents: null
+    StateEvents: null
+- {trailer.isoformat()}:
+    CropCalendar: null
+    TimedEvents: null
+    StateEvents: null
+"""
     # The reader opens the path itself. A fixed /tmp path does not exist on Windows.
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False) as handle:
         agro_path = Path(handle.name)
@@ -127,7 +150,7 @@ AgroManagement:
 {extra}
     TimedEvents: {timed_events}
     StateEvents: null
-"""
+{fallow}"""
         )
     try:
         return YAMLAgroManagementReader(str(agro_path))
@@ -155,11 +178,11 @@ def _providers(timed_events="null", **agro):
     return crop, soil, site, _agro(timed_events, **agro)
 
 
-def _config():
+def _config(output_vars=None):
     return Configuration(
         CROP=Wofost81,
         SOIL=SoilModuleWrapper_NWLP_MLWB_SNOMIN,
-        OUTPUT_VARS=[*_DAILY, *_LAYERED, *_PROFILE],
+        OUTPUT_VARS=output_vars or [*_DAILY, *_LAYERED, *_PROFILE],
     )
 
 
@@ -232,14 +255,14 @@ def _run_pcse(output_vars, site_overrides=None, timed_events="null", n_days=None
     return reference.get_output()
 
 
-def _run_diff(overrides=None, timed_events="null", n_days=None, **agro):
+def _run_diff(overrides=None, timed_events="null", n_days=None, output_vars=None, **agro):
     crop, soil, site, agro = _providers(timed_events, **agro)
     params = ParameterProvider(cropdata=crop, soildata=soil, sitedata=site)
     params.set_active_crop(_CROP_NAME, _VARIETY_NAME, "sowing", "harvest")
     for name, value in (overrides or {}).items():
         params[name] = value
     rows = _weather_rows(n_days)
-    model = Engine(_config())
+    model = Engine(_config(output_vars))
     model.setup(params, iter(rows), agro)
     model.run_till(rows[-1]["DAY"])
     return model.get_output()
@@ -459,8 +482,8 @@ def _batch_member(output, index):
     member = []
     for day in output:
         sliced = dict(day)
-        for name in (*_DAILY, *_LAYERED):
-            if name in sliced:
+        for name in (*_DAILY, *_LAYERED, *_PROFILE, "WLV", "WST", "WSO", "WRT"):
+            if name in sliced and sliced[name] is not None:
                 sliced[name] = _member(sliced[name], index)
         member.append(sliced)
     return member
@@ -575,27 +598,150 @@ def test_mixed_ifunrn_matches_independent_runs():
     assert diverged
 
 
-def test_crop_residues_match_pcse():
-    """Harvest residues ploughed into SNOMIN match PCSE on the following days."""
-    ComputeConfig.set_dtype(torch.float64)
-    ComputeConfig.set_device("cpu")
-    extra = """
+_RESIDUE_EXTRA = """
         frac_LV_harvested: 0.5
         frac_ST_harvested: 0.8
         frac_SO_harvested: 1.0
         ploughing_depth: 25"""
-    names = [*_DAILY, *_PROFILE]
+_RESIDUE_FRACTIONS = {"LV": 0.5, "ST": 0.8, "SO": 1.0}
+_RESIDUE_ORGANS = ("WLV", "WST", "WSO", "WRT", "NamountLV", "NamountST", "NamountSO", "NamountRT")
+
+
+def _day(series, day):
+    return next(row for row in series if row["day"] == day)
+
+
+def _scalar(row, name):
+    return _numbers(row[name])[0]
+
+
+def test_crop_residues_conserve_nitrogen_and_match_pcse_biomass():
+    """Residues show up after harvest and move the crop's own nitrogen into the soil.
+
+    The campaign continues for a fallow day so the incorporation, which is
+    integrated on the day after harvest, is in the output. PCSE 6.1 multiplies
+    residue biomass by the organ nitrogen totals and therefore creates
+    nitrogen; organic matter and carbon still follow PCSE.
+    """
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    start, _end = _period(_SHORT_RUN)
+    harvest = start + dt.timedelta(days=20)
+    incorporated = harvest + dt.timedelta(days=1)
+    campaign = dict(
+        n_days=_SHORT_RUN,
+        end_days=20,
+        extra=_RESIDUE_EXTRA,
+        fallow_after=True,
+    )
+    organ_names = [*_DAILY, *_PROFILE, *_RESIDUE_ORGANS]
     reference = _run_pcse(
-        names,
+        ["ORGMATT", "CORGT", "NORGT"],
+        calendar="CropCalendarWithCropResidues",
+        **campaign,
+    )
+    residue = _run_diff(
+        output_vars=organ_names, calendar="CropCalendarWithCropResidues", **campaign
+    )
+    plain = _run_diff(calendar="CropCalendar", n_days=_SHORT_RUN, end_days=20, fallow_after=True)
+
+    assert len(residue) == _SHORT_RUN
+    assert residue[-1]["day"] > harvest
+    residue_pools = _day(residue, incorporated)
+    plain_pools = _day(plain, incorporated)
+    # Profile totals are tens of thousands of kg/ha, so a relative tolerance
+    # would hide the few kilograms that harvest residues add.
+    assert abs(_scalar(residue_pools, "ORGMATT") - _scalar(plain_pools, "ORGMATT")) > 1.0
+    assert abs(_scalar(residue_pools, "NORGT") - _scalar(plain_pools, "NORGT")) > 0.01
+    _assert_series(reference, residue, names=["ORGMATT", "CORGT"])
+
+    harvest_row = _day(residue, harvest)
+    conserved = sum(
+        (1.0 - _RESIDUE_FRACTIONS[organ]) * _scalar(harvest_row, f"Namount{organ}")
+        for organ in ("LV", "ST", "SO")
+    )
+    conserved += _scalar(harvest_row, "NamountRT")
+    # PCSE multiplies the leftover biomass by the nitrogen total. That product
+    # is not a nitrogen amount; the soil input above is the leftover total.
+    pcse_shoot_nitrogen = sum(
+        (1.0 - _RESIDUE_FRACTIONS[organ])
+        * _scalar(harvest_row, f"W{organ}")
+        * _scalar(harvest_row, f"Namount{organ}")
+        for organ in ("LV", "ST", "SO")
+    )
+    added = _scalar(residue_pools, "NORGT") - _scalar(plain_pools, "NORGT")
+    assert _close(added, conserved, tol=1e-3)
+    pcse_total = pcse_shoot_nitrogen + _scalar(harvest_row, "NamountRT")
+    assert not _close(added, pcse_total, tol=1e-2)
+    pcse_norg = _scalar(_day(reference, incorporated), "NORGT")
+    assert not _close(_scalar(residue_pools, "NORGT"), pcse_norg)
+
+
+def test_batched_residues_match_scalar_runs():
+    """Each member of a harvest batch matches its own scalar run."""
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    campaign = dict(
         n_days=_SHORT_RUN,
         calendar="CropCalendarWithCropResidues",
         end_days=20,
-        extra=extra,
+        extra=_RESIDUE_EXTRA,
+        fallow_after=True,
     )
-    model = _run_diff(
-        n_days=_SHORT_RUN,
+    scalars = [
+        _run_diff(
+            {"IFUNRN": torch.tensor(value, dtype=torch.float64)},
+            output_vars=[*_PROFILE],
+            **campaign,
+        )
+        for value in (0.0, 1.0)
+    ]
+    batch = _run_diff(
+        {
+            "IFUNRN": torch.tensor([0.0, 1.0], dtype=torch.float64),
+        },
+        output_vars=[*_PROFILE],
+        **campaign,
+    )
+    for index, scalar in enumerate(scalars):
+        _assert_series(_batch_member(batch, index), scalar, names=_PROFILE)
+
+
+def test_harvest_residues_keep_same_day_fertilizer():
+    """A mineral amendment on the harvest day is not replaced by the residue event."""
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    start, _end = _period(_SHORT_RUN)
+    harvest = start + dt.timedelta(days=20)
+    incorporated = harvest + dt.timedelta(days=1)
+    fertilizer = f"""
+      - event_signal: apply_n_snomin
+        name: Harvest day fertilizer
+        comment: amount in kg material/ha
+        events_table:
+        - {harvest.isoformat()}:
+            amount: 100
+            application_depth: 10
+            cnratio: 10
+            initial_age: 1
+            f_NH4N: 0.15
+            f_NO3N: 0.05
+            f_orgmat: 0.4
+"""
+    campaign = dict(n_days=_SHORT_RUN, end_days=20, extra=_RESIDUE_EXTRA, fallow_after=True)
+    with_fertilizer = _run_diff(
+        timed_events=fertilizer,
         calendar="CropCalendarWithCropResidues",
-        end_days=20,
-        extra=extra,
+        output_vars=["NH4"],
+        **campaign,
     )
-    _assert_series(reference, model, names=names)
+    residues_only = _run_diff(
+        calendar="CropCalendarWithCropResidues",
+        output_vars=["NH4"],
+        **campaign,
+    )
+    # Internal NH4 is kg/m2. One kilogram per hectare is 1e-4 kg/m2.
+    added = sum(_numbers(_day(with_fertilizer, incorporated)["NH4"])) - sum(
+        _numbers(_day(residues_only, incorporated)["NH4"])
+    )
+    assert added > 1e-4

@@ -650,6 +650,10 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
     ``DEPNR < 3`` uses the straight-through estimator in ``SWEAF``. ``IAIRDU`` and
     ``IOX`` are switches. Oxygen stress uses the water balance ``DSOS`` counter.
     ``OMEGAC`` limits how far uptake in wet layers can replace a dry layer.
+    A crop file that does not define ``OMEGAC`` gets ``1.0``, so the compensation
+    multiplier stays at one. A layer drier than wilting point contributes no
+    uptake: PCSE 6.1 can return that layer's negative availability as
+    transpiration, and this module floors the available water at zero.
     """
 
     soil_profile = Any()
@@ -702,6 +706,10 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
                 arrays or scalars. See PCSE documentation for details.
             shape (tuple | torch.Size | None): Target shape for the states and rates.
         """
+        # The published wheat files predate this parameter. 1.0 leaves the
+        # compensation multiplier at one, which is no extra uptake.
+        if "OMEGAC" not in parvalues:
+            parvalues.set_override("OMEGAC", 1.0, check=False)
         self.soil_profile = parvalues["soil_profile"]
         self._initialize_base(
             day,
@@ -905,7 +913,9 @@ def _layered_rates(
     rftra = torch.where(TRAMX > _epsilon, tra / tramx, torch.ones_like(tra))
     compensate = torch.minimum(1.0 / torch.clamp(rftra, min=_epsilon), 1.0 / OMEGAC)
     demand = RFOS * uptake * compensate
-    available = (sm_layers - layer_smw) * (depth_hi - depth_lo)
+    # PCSE 6.1 uses the raw difference, which is negative below wilting point
+    # and then becomes negative transpiration. Uptake cannot extract that water.
+    available = torch.clamp((sm_layers - layer_smw) * (depth_hi - depth_lo), min=0.0)
     capped = torch.where(demand <= available, demand, available)
     inactive = (tra == 0).reshape((1,) + tuple(tra.shape))
     TRALY = torch.where(inactive, torch.zeros_like(capped), capped)

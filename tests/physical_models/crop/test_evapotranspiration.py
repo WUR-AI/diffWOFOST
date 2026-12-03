@@ -615,7 +615,13 @@ class TestEvapotranspiration:
                 )
 
 
-def _minimal_parvalues(device: str, *, include_co2: bool = False, include_layers: bool = False):
+def _minimal_parvalues(
+    device: str,
+    *,
+    include_co2: bool = False,
+    include_layers: bool = False,
+    include_omegac: bool = True,
+):
     dtype = torch.float64
     pars: dict[str, object] = {
         "CFET": torch.tensor(1.0, dtype=dtype, device=device),
@@ -643,7 +649,8 @@ def _minimal_parvalues(device: str, *, include_co2: bool = False, include_layers
             SimpleNamespace(SMW=0.16, SMFCF=0.30, SM0=0.41, CRAIRC=0.06, Thickness=20.0),
         ]
         pars["soil_profile"] = soil_profile
-        pars["OMEGAC"] = torch.tensor(1.0, dtype=dtype, device=device)
+        if include_omegac:
+            pars["OMEGAC"] = torch.tensor(1.0, dtype=dtype, device=device)
 
     return ParameterProvider(cropdata=pars)
 
@@ -746,6 +753,46 @@ class TestEvapotranspirationVariants:
         module.calc_rates(datetime.date(2000, 1, 3), drv)
         rfosmx = [(0.40 - 0.39) / 0.06, (0.41 - 0.39) / 0.06]
         assert module.rates.RFOS.tolist() == pytest.approx(rfosmx)
+
+    def test_missing_omegac_defaults_to_one(self, device):
+        """A wheat file without OMEGAC still builds, with no extra compensation."""
+        pars = _minimal_parvalues(
+            device, include_co2=True, include_layers=True, include_omegac=False
+        )
+        module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), VariableKiosk(), pars)
+        assert torch.allclose(
+            module.params.OMEGAC, torch.tensor(1.0, dtype=torch.float64, device=device)
+        )
+
+    def test_layer_below_wilting_point_does_not_transpire(self, device):
+        """Uptake from a dry layer is zero rather than its negative availability."""
+        dtype = torch.float64
+        pars = _minimal_parvalues(device, include_co2=True, include_layers=True)
+        kiosk = VariableKiosk()
+        oid = 0
+        for name in ("DVS", "LAI", "RD", "SM"):
+            kiosk.register_variable(oid, name, type="S", publish=True)
+        kiosk.set_variable(oid, "DVS", torch.tensor(1.0, dtype=dtype, device=device))
+        kiosk.set_variable(oid, "LAI", torch.tensor(3.0, dtype=dtype, device=device))
+        kiosk.set_variable(oid, "RD", torch.tensor(30.0, dtype=dtype, device=device))
+        kiosk.set_variable(
+            oid,
+            "SM",
+            [
+                torch.tensor(0.05, dtype=dtype, device=device),
+                torch.tensor(0.30, dtype=dtype, device=device),
+            ],
+        )
+        drv = dict(
+            ET0=torch.tensor(0.5, dtype=dtype, device=device),
+            E0=torch.tensor(0.6, dtype=dtype, device=device),
+            ES0=torch.tensor(0.55, dtype=dtype, device=device),
+        )
+        module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), kiosk, pars)
+        module.calc_rates(datetime.date(2000, 1, 2), drv)
+        assert torch.all(module.rates.TRALY >= 0)
+        assert torch.all(module.rates.TRA > 0)
+        assert torch.allclose(module.rates.TRALY[0], torch.zeros_like(module.rates.TRALY[0]))
 
     def test_layered_kernel_compiles_and_matches_eager(self, inductor_compiler):
         """`_layered_rates` must compile with fullgraph=True and give eager results.
