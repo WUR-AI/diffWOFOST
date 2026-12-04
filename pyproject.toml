@@ -27,7 +27,7 @@ classifiers = [
 dependencies = [
     "safetensors",
     "torch",
-    "pcse",
+    "pcse>=6.1",
     "xarray",
 ]
 description = "Differentiable WOFOST"

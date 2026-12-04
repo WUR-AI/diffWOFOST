@@ -487,7 +487,7 @@ def test_wofost81_assimilation_matches_pcse():
     from types import SimpleNamespace
     from pcse.base.parameter_providers import ParameterProvider
     from pcse.base.variablekiosk import VariableKiosk
-    from pcse.crop.assimilation import WOFOST81_Assimilation as PcseAssimilation
+    from pcse.crop.wofost.assimilation import WOFOST81_Assimilation as PcseAssimilation
     from diffwofost.physical_models.config import ComputeConfig
     from diffwofost.physical_models.crop.assimilation import WOFOST81_Assimilation
 
@@ -525,6 +525,63 @@ def test_wofost81_assimilation_matches_pcse():
         torch.testing.assert_close(
             got, torch.tensor(reference, dtype=got.dtype), rtol=1e-6, atol=1e-8
         )
+
+
+def test_wofost81_tmpftb_follows_daytime_temperature():
+    """A sloping TMPFTB is read at DTEMP, so the daily mean does not set it."""
+    import datetime
+    from types import SimpleNamespace
+    from pcse.base.parameter_providers import ParameterProvider
+    from pcse.base.variablekiosk import VariableKiosk
+    from pcse.crop.wofost.assimilation import WOFOST81_Assimilation as PcseAssimilation
+    from diffwofost.physical_models.config import ComputeConfig
+    from diffwofost.physical_models.crop.assimilation import WOFOST81_Assimilation
+
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    day = datetime.date(2010, 6, 1)
+    tables = {
+        "AMAX_LNB": 0.5,
+        "AMAX_REF": 40.0,
+        "AMAX_SLP": 20.0,
+        "KN": 0.5,
+        "CO2": 360.0,
+        "EFFTB": [0.0, 0.45, 40.0, 0.45],
+        "KDIFTB": [0.0, 0.6, 2.0, 0.6],
+        "TMPFTB": [0.0, 1.0, 40.0, 0.0],
+        "TMNFTB": [0.0, 1.0, 40.0, 1.0],
+        "CO2AMAXTB": [40.0, 0.0, 360.0, 1.0, 720.0, 1.2],
+        "CO2EFFTB": [40.0, 0.0, 360.0, 1.0, 720.0, 1.2],
+    }
+    states = {"DVS": 1.0, "LAI": 2.0, "NamountLV": 40.0}
+
+    def assimilate(temp, dtemp):
+        weather = {"IRRAD": 15e6, "TEMP": temp, "DTEMP": dtemp, "TMIN": 10.0, "LAT": 52.0}
+        kiosk = VariableKiosk()
+        for name, value in states.items():
+            kiosk.register_variable(0, name, type="S", publish=True)
+            kiosk.set_variable(0, name, value)
+        reference = PcseAssimilation(day, kiosk, ParameterProvider(cropdata=tables))(
+            day, SimpleNamespace(**weather)
+        )
+        tensor_kiosk = VariableKiosk()
+        for name, value in states.items():
+            tensor_kiosk.register_variable(0, name, type="S", publish=True)
+            tensor_kiosk.set_variable(0, name, torch.tensor(value))
+        got = WOFOST81_Assimilation(day, tensor_kiosk, ParameterProvider(cropdata=tables))(
+            day, weather
+        )
+        return got, reference
+
+    cool_day, cool_reference = assimilate(30.0, 10.0)
+    warm_day, warm_reference = assimilate(10.0, 30.0)
+    torch.testing.assert_close(
+        cool_day, torch.tensor(cool_reference, dtype=cool_day.dtype), rtol=1e-6, atol=1e-8
+    )
+    torch.testing.assert_close(
+        warm_day, torch.tensor(warm_reference, dtype=warm_day.dtype), rtol=1e-6, atol=1e-8
+    )
+    assert cool_day.item() > warm_day.item()
 
 
 def _assimilation_pgass(overrides, lai, n_amount_lv):

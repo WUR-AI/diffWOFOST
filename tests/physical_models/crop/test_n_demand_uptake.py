@@ -4,7 +4,7 @@ import datetime
 import torch
 from pcse.base.parameter_providers import ParameterProvider
 from pcse.base.variablekiosk import VariableKiosk
-from pcse.crop.nutrients.n_demand_uptake import N_Demand_Uptake as PcseNDemand
+from pcse.crop.wofost.n_demand_uptake import N_Demand_Uptake as PcseNDemand
 from diffwofost.physical_models.crop.nutrients.n_demand_uptake import N_Demand_Uptake
 
 DAY = datetime.date(2010, 6, 1)

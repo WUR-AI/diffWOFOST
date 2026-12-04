@@ -1,7 +1,7 @@
 import pytest
 import torch
 from pcse.agromanager import AgroManager
-from pcse.crop.phenology import DVS_Phenology
+from pcse.crop.wofost.phenology import DVS_Phenology
 from pcse.soil.classic_waterbalance import WaterbalancePP
 from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.config import Configuration
