@@ -512,9 +512,9 @@ class DVS_Phenology(SimulationObject):
         is_active = effective_start <= day0
 
         # Define initial stage type (emergence/sowing) and fill the
-        # respective day of sowing/emergence (DOS/DOE)
-        # (emergence: 1 = vegetative, DOS not applicable; sowing: 0 = emerging,
-        # DOE not yet occurred)
+        # respective day of sowing/emergence (DOS/DOE):
+        # - emergence -> stage = 1 (vegetative), DOS not applicable;
+        # - sowing -> stage = 0 (emerging), DOE not yet occurred.
         at_emergence = self._start_at_emergence
         stage_today = torch.where(at_emergence, self._ones, self._zeros)
         doe_today = torch.where(at_emergence, day0, -self._ones)
