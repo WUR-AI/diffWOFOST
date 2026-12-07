@@ -80,7 +80,7 @@ class EnumTensor(Tensor):
         """Map strings to their index in `values`, then cast into a tensor."""
         if not isinstance(value, torch.Tensor):
             value = np.asarray(value)
-            if value.dtype.kind in "US":
+            if value.dtype.kind in "UO":  # str or object (e.g. from pandas)
                 matches = value[..., None] == self.values  # shape (*batch, n_values)
                 if not matches.any(axis=-1).all():
                     self.error(obj, value)
