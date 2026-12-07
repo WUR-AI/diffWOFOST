@@ -102,8 +102,6 @@ def prepare_engine_input(
         )
     else:
         weather_data_df = pd.DataFrame(weather_data)
-        if "DTEMP" not in weather_data_df.columns:
-            weather_data_df["DTEMP"] = (weather_data_df["TEMP"] + weather_data_df["TMAX"]) / 2.0
         weather_data_iterator = to_weather_data_iterator(weather_data_df, check=meteo_range_checks)
 
         # create a list out of the iterator, so that the weather data can be reused in several tests
