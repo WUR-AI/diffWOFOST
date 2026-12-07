@@ -781,6 +781,44 @@ class TestWofost72_WLP:
             for name in wofost72_fd_config.OUTPUT_VARS
         )
 
+    def test_wofost72_with_mixed_crop_start_type(self, device):
+        # A batch mixing sowing and emergence starts must match, element by element,
+        # the runs where all elements share the same start type.
+        def run(start_type):
+            test_data_url = f"{phy_data_folder}/test_potentialproduction_wofost72_05.yaml"
+            test_data = get_test_data(test_data_url)
+            (
+                crop_model_params_provider,
+                weather_data_provider,
+                agro_management_inputs,
+                external_states,
+            ) = prepare_engine_input(test_data, ["TDWI"])
+            tdwi = crop_model_params_provider["TDWI"].repeat(2)
+            crop_model_params_provider.set_override("TDWI", tdwi, check=False)
+            crop_model_params_provider.set_override("CROP_START_TYPE", start_type, check=False)
+            engine = EngineTestHelper(config=wofost72_config)
+            engine.setup(
+                crop_model_params_provider,
+                weather_data_provider,
+                agro_management_inputs,
+                external_states,
+            )
+            engine.run_till_terminate()
+            results = engine.get_output()
+            return {
+                var: torch.stack([r[var] for r in results]).cpu()
+                for var in wofost72_config.OUTPUT_VARS
+            }
+
+        mixed = run(["sowing", "emergence"])
+        for el, start_type in enumerate(("sowing", "emergence")):
+            uniform = run(start_type)
+            for var in wofost72_config.OUTPUT_VARS:
+                n = min(len(mixed[var]), len(uniform[var]))
+                torch.testing.assert_close(mixed[var][:n, el], uniform[var][:n, el])
+        # sanity check: the two start types really behave differently
+        assert not torch.equal(mixed["DVS"][:, 0], mixed["DVS"][:, 1])
+
 
 @pytest.mark.usefixtures("fast_mode")
 class TestDiffWofost72Gradients:
