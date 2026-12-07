@@ -259,3 +259,35 @@ class TestToWeatherDataIteratorFromDataset:
         first = next(weather_data_iter)
         assert len(first) == 1
         assert "TEMP" in first
+
+
+@pytest.mark.parametrize(
+    "to_data", [pd.DataFrame, lambda d: xr.Dataset({k: ("DAY", v) for k, v in d.items()})]
+)
+class TestDeriveMissingVariables:
+    def test_not_derived_if_disabled(self, to_data):
+        data = to_data({"TMIN": [8.0, 6.0], "TMAX": [16.0, 14.0]})
+        first = next(to_weather_data_iterator(data, derive_missing_variables=False))
+        assert set(first) == {"TMIN", "TMAX"}
+
+    def test_derives_temp_and_dtemp(self, to_data):
+        data = to_data({"TMIN": [8.0, 6.0], "TMAX": [16.0, 14.0]})
+        first = next(to_weather_data_iterator(data))
+        assert torch.equal(first["TEMP"], torch.tensor(12.0))
+        assert torch.equal(first["DTEMP"], torch.tensor(14.0))
+
+    def test_temp_only(self, to_data):
+        data = to_data({"TEMP": [10.0, 11.0]})
+        first = next(to_weather_data_iterator(data))
+        assert set(first) == {"TEMP"}
+
+    def test_nothing_derived_without_tmax(self, to_data):
+        data = to_data({"TMIN": [8.0, 6.0]})
+        first = next(to_weather_data_iterator(data))
+        assert set(first) == {"TMIN"}
+
+    def test_provided_values_not_overwritten(self, to_data):
+        data = to_data({"TMIN": [8.0], "TMAX": [16.0], "TEMP": [10.0], "DTEMP": [11.0]})
+        first = next(to_weather_data_iterator(data))
+        assert torch.equal(first["TEMP"], torch.tensor(10.0))
+        assert torch.equal(first["DTEMP"], torch.tensor(11.0))

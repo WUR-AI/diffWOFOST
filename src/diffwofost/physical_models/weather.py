@@ -44,6 +44,7 @@ def to_weather_data_iterator(
     check: bool = True,
     skipna: bool = True,
     time_dim: str | None = None,
+    derive_missing_variables: bool = True,
 ) -> Iterator:
     """Weather data generator from a Pandas DataFrame or an xarray Dataset.
 
@@ -66,6 +67,10 @@ def to_weather_data_iterator(
             * the name of the dimension of the "DAY" coordinate (if present).
             * the first element of `diffwofost.physical_models.weather.TIME_DIM_NAMES` in
                 `data.dims`.
+        derive_missing_variables (bool, optional): If True, derive missing variables from the
+            available ones, as PCSE does: `TEMP = (TMIN + TMAX) / 2` and
+            `DTEMP = (TEMP + TMAX) / 2`. A variable is only derived if its inputs are present
+            (nothing is derived without TMAX). Defaults to True.
 
     Yields:
         dict[str, typing.Any]: Weather variables as key-value pairs. Variables will be converted
@@ -77,18 +82,21 @@ def to_weather_data_iterator(
         ...     "DAY": ["2020-04-01", "2020-04-02", "2020-04-03", "2020-04-04"],
         ...     "TEMP": [10., 11., 9., 12.],
         ... })
-        >>> weather_data_iter = iterator_from_dataframe(weather_data)
+        >>> weather_data_iter = to_weather_data_iterator(weather_data)
         >>> next(weather_data_iter)
         {'DAY': datetime.date(2020, 4, 1), 'TEMP': tensor(10.)}
         >>> weather_data_faulty = pd.DataFrame({
         ...     "DAY": ["2020-04-01", "2020-04-02", "2020-04-03", "2020-04-04"],
         ...     "TEMP": [10., 1000., 9., 12.], # unrealistic temperature
         ... })
-        >>> iterator_from_dataframe(weather_data_faulty)
+        >>> to_weather_data_iterator(weather_data_faulty)
         ValueError: Values for `TEMP` outside the range [-50.0, 60.0] (expected unit is Celsius).
 
     """
     _check_weather_variable_keys(data)
+
+    if derive_missing_variables:
+        data = _derive_missing_variables(data)
 
     iter_dim = _get_iterator_dimension(data, time_dim)
     dim_sizes = _get_dimension_sizes(data, iter_dim)
@@ -120,6 +128,15 @@ def _check_weather_variable_keys(data: pd.DataFrame | xr.Dataset) -> None:
             "No weather variable found. Variables should be named as the keys of "
             "`diffwofost.physical_models.weather.WEATHER_VARIABLES`."
         )
+
+
+def _derive_missing_variables(data: pd.DataFrame | xr.Dataset) -> pd.DataFrame | xr.Dataset:
+    """Derive TEMP and DTEMP from TMIN/TMAX as PCSE does (pcse/engine.py), if missing."""
+    if "TEMP" not in data and "TMIN" in data and "TMAX" in data:
+        data = data.assign(TEMP=(data["TMIN"] + data["TMAX"]) / 2.0)
+    if "DTEMP" not in data and "TEMP" in data and "TMAX" in data:
+        data = data.assign(DTEMP=(data["TEMP"] + data["TMAX"]) / 2.0)
+    return data
 
 
 def _get_iterator_dimension(
