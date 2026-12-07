@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 from traitlets_pcse import All
 from traitlets_pcse import TraitType
@@ -60,3 +61,28 @@ class Tensor(TraitType):
     def from_string(self, s):
         """Casting tensor from string is not supported for now."""
         raise NotImplementedError
+
+
+class EnumTensor(Tensor):
+    """Tensor of indices into a fixed list of string values.
+
+    Accepts a string, an array-like of strings (one per batch element), or a tensor of
+    indices; strings are replaced by their index in `values`.
+    """
+
+    info_text = "a string, an array-like of strings or a tensor of indices"
+
+    def __init__(self, values, **kwargs):
+        super().__init__(default_value=[], **kwargs)
+        self.values = np.array(values)
+
+    def validate(self, obj, value):
+        """Map strings to their index in `values`, then cast into a tensor."""
+        if not isinstance(value, torch.Tensor):
+            value = np.asarray(value)
+            if value.dtype.kind in "UO":  # str or object (e.g. from pandas)
+                matches = value[..., None] == self.values  # shape (*batch, n_values)
+                if not matches.any(axis=-1).all():
+                    self.error(obj, value)
+                value = matches.argmax(axis=-1)
+        return super().validate(obj, value)
