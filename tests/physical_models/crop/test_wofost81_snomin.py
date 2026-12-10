@@ -623,9 +623,9 @@ def test_crop_residues_conserve_nitrogen_and_match_pcse_biomass():
     """Residues show up after harvest and move the crop's own nitrogen into the soil.
 
     The campaign continues for a fallow day so the incorporation, which is
-    integrated on the day after harvest, is in the output. PCSE 6.1 multiplies
-    residue biomass by the organ nitrogen totals and therefore creates
-    nitrogen; organic matter and carbon still follow PCSE.
+    integrated on the day after harvest, is in the output. PCSE 6.1.1 ploughs
+    in the unharvested fraction of each organ nitrogen total, as this module
+    does. PCSE 6.1.0 multiplied that total by the residue biomass.
     """
     ComputeConfig.set_dtype(torch.float64)
     ComputeConfig.set_device("cpu")
@@ -665,8 +665,8 @@ def test_crop_residues_conserve_nitrogen_and_match_pcse_biomass():
         for organ in ("LV", "ST", "SO")
     )
     conserved += _scalar(harvest_row, "NamountRT")
-    # PCSE multiplies the leftover biomass by the nitrogen total. That product
-    # is not a nitrogen amount; the soil input above is the leftover total.
+    # The 6.1.0 product of leftover biomass and the nitrogen total is not a
+    # nitrogen amount. The soil input above is the leftover total.
     pcse_shoot_nitrogen = sum(
         (1.0 - _RESIDUE_FRACTIONS[organ])
         * _scalar(harvest_row, f"W{organ}")
@@ -678,7 +678,7 @@ def test_crop_residues_conserve_nitrogen_and_match_pcse_biomass():
     pcse_total = pcse_shoot_nitrogen + _scalar(harvest_row, "NamountRT")
     assert not _close(added, pcse_total, tol=1e-2)
     pcse_norg = _scalar(_day(reference, incorporated), "NORGT")
-    assert not _close(_scalar(residue_pools, "NORGT"), pcse_norg)
+    assert _close(_scalar(residue_pools, "NORGT"), pcse_norg)
 
 
 def test_full_shoot_harvest_keeps_finite_nitrogen_gradients():

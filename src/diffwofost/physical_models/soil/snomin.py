@@ -269,17 +269,18 @@ class SNOMIN(SimulationObject):
             corg.append(carbon)
             norg.append(carbon / layer.CNRatioSOMI)
 
-        # Amendment axis first, layer axis second: (1, n_layers, *batch).
-        # Layer properties are identical for every batch member; parameters
-        # such as A0SOM already carry the batch axis.
+        # Organic pools are (amendment, layer, *batch). The first axis starts at
+        # length 1, the organic matter already in the soil; later residues are
+        # extra rows. Mineral nitrogen is (layer, *batch): one pool per layer,
+        # and a later application adds into those values. soil_ndim counts the
+        # soil axes that must stay in front of the batch. Initial layer values
+        # are shared; a parameter such as A0SOM may already carry the batch.
         batch = tuple(params.shape)
         self._batch_ndim = len(batch)
-        # Organic pools are one amendment of every layer: two axes before the batch.
         age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch, soil_ndim=2)
         orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch, soil_ndim=2)
         corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch, soil_ndim=2)
         norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch, soil_ndim=2)
-        # Mineral nitrogen is one value per layer: only the layer axis before the batch.
         nh4 = _with_batch(nh4, batch, soil_ndim=1)
         no3 = _with_batch(no3, batch, soil_ndim=1)
 
@@ -617,9 +618,9 @@ class SNOMIN(SimulationObject):
 
         Shoot residues use the ploughing depth. Roots use the current rooting
         depth. ``NamountLV``, ``NamountST`` and ``NamountSO`` are already the
-        total nitrogen in each organ, in kg/ha. PCSE 6.1 multiplies those
-        totals by the residue biomass, which creates nitrogen. The amount
-        ploughed in here is the fraction of each total that was not harvested.
+        total nitrogen in each organ, in kg/ha. The amount ploughed in is the
+        fraction of each total that was not harvested. PCSE 6.1.0 multiplied
+        those totals by the residue biomass; PCSE 6.1.1 uses this fraction.
         """
         kiosk = self.kiosk
         leaf = _residue_fraction(self._frac_LV_harvested) * kiosk["WLV"]
