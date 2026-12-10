@@ -269,17 +269,20 @@ class SNOMIN(SimulationObject):
             corg.append(carbon)
             norg.append(carbon / layer.CNRatioSOMI)
 
-        # Amendment axis first, layer axis second: (1, n_layers, *batch).
-        # Layer properties are identical for every batch member; parameters
-        # such as A0SOM already carry the batch axis.
+        # Organic pools are (amendment, layer, *batch). The first axis starts at
+        # length 1, the organic matter already in the soil; later residues are
+        # extra rows. Mineral nitrogen is (layer, *batch): one pool per layer,
+        # and a later application adds into those values. soil_ndim counts the
+        # soil axes that must stay in front of the batch. Initial layer values
+        # are shared; a parameter such as A0SOM may already carry the batch.
         batch = tuple(params.shape)
         self._batch_ndim = len(batch)
-        age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch)
-        orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch)
-        corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch)
-        norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch)
-        nh4 = _with_batch(nh4, batch)
-        no3 = _with_batch(no3, batch)
+        age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        nh4 = _with_batch(nh4, batch, soil_ndim=1)
+        no3 = _with_batch(no3, batch, soil_ndim=1)
 
         zeros = params.A0SOM.new_zeros(params.shape)
         self.states = self.StateVariables(
@@ -342,7 +345,9 @@ class SNOMIN(SimulationObject):
         self._NO3I = no3
 
         # Connect the module to the AgroManager amendment signal.
+        self._flag_include_crop_residues = False
         self._connect_signal(self._on_APPLY_N_SNOMIN, signals.apply_n_snomin)
+        self._connect_signal(self._apply_crop_residues, signals.apply_crop_residues_snomin)
 
     def calc_rates(self, day: datetime.date, drv):
         """Rates of ageing, mineralisation, nitrification, uptake and leaching."""
@@ -352,6 +357,11 @@ class SNOMIN(SimulationObject):
         kiosk = self.kiosk
         profile = self.soiln_profile
         delt = 1.0
+        # Crop residues are signalled when the crop finishes. Incorporation waits
+        # until this rate step, after every pool has integrated.
+        if self._flag_include_crop_residues:
+            self._flag_include_crop_residues = False
+            self._include_crop_residues()
         # External inputs, converted to metres and kg m-2 where SNOMIN needs them.
         temperature = _as_tensor(drv.TEMP if hasattr(drv, "TEMP") else drv["TEMP"])
         infiltration = kiosk["RIN"] * _CM_TO_M
@@ -570,19 +580,77 @@ class SNOMIN(SimulationObject):
         )
 
         n_layers = len(profile)
-        zeros = torch.zeros((1, n_layers), dtype=self._dtype, device=self._device)
-        age_row = age.expand(1, n_layers)
+        batch = tuple(self.params.shape)
+        zeros = torch.zeros((1, n_layers, *batch), dtype=self._dtype, device=self._device)
+        age_row = _per_layer(age, n_layers, batch).unsqueeze(0)
         self.states.AGE0 = torch.cat((self.states.AGE0, age_row), dim=0)
         self.states.ORGMAT = torch.cat((self.states.ORGMAT, zeros), dim=0)
         self.states.CORG = torch.cat((self.states.CORG, zeros), dim=0)
         self.states.NORG = torch.cat((self.states.NORG, zeros), dim=0)
         self.states.AGE = torch.cat((self.states.AGE, zeros), dim=0)
         self._RAGEAM = torch.cat((self._RAGEAM, age_row), dim=0)
-        self._RORGMATAM = torch.cat((self._RORGMATAM, org_am.unsqueeze(0) * _M2_TO_HA), dim=0)
-        self._RCORGAM = torch.cat((self._RCORGAM, corg_am.unsqueeze(0) * _M2_TO_HA), dim=0)
-        self._RNORGAM = torch.cat((self._RNORGAM, norg_am.unsqueeze(0) * _M2_TO_HA), dim=0)
-        self._RNH4AM = nh4_am * _M2_TO_HA
-        self._RNO3AM = no3_am * _M2_TO_HA
+        self._RORGMATAM = torch.cat(
+            (self._RORGMATAM, _amendment_row(org_am, batch) * _M2_TO_HA), dim=0
+        )
+        self._RCORGAM = torch.cat(
+            (self._RCORGAM, _amendment_row(corg_am, batch) * _M2_TO_HA), dim=0
+        )
+        self._RNORGAM = torch.cat(
+            (self._RNORGAM, _amendment_row(norg_am, batch) * _M2_TO_HA), dim=0
+        )
+        # Mineral rates are one pool per layer. A later amendment on the same
+        # day adds to them; replacing the tensor would drop an earlier event.
+        self._RNH4AM = self._RNH4AM + _with_batch(nh4_am, batch, soil_ndim=1) * _M2_TO_HA
+        self._RNO3AM = self._RNO3AM + _with_batch(no3_am, batch, soil_ndim=1) * _M2_TO_HA
+
+    def _apply_crop_residues(
+        self, frac_LV_harvested, frac_ST_harvested, frac_SO_harvested, ploughing_depth
+    ):
+        """Remember a harvest residue event until the next rate step."""
+        self._flag_include_crop_residues = True
+        self._frac_LV_harvested = frac_LV_harvested
+        self._frac_ST_harvested = frac_ST_harvested
+        self._frac_SO_harvested = frac_SO_harvested
+        self._ploughing_depth = ploughing_depth
+
+    def _include_crop_residues(self):
+        """Plough harvest residues and roots in as two organic amendments.
+
+        Shoot residues use the ploughing depth. Roots use the current rooting
+        depth. ``NamountLV``, ``NamountST`` and ``NamountSO`` are already the
+        total nitrogen in each organ, in kg/ha. The amount ploughed in is the
+        fraction of each total that was not harvested. PCSE 6.1.0 multiplied
+        those totals by the residue biomass; PCSE 6.1.1 uses this fraction.
+        """
+        kiosk = self.kiosk
+        leaf = _residue_fraction(self._frac_LV_harvested) * kiosk["WLV"]
+        stem = _residue_fraction(self._frac_ST_harvested) * kiosk["WST"]
+        storage = _residue_fraction(self._frac_SO_harvested) * kiosk["WSO"]
+        shoot = leaf + stem + storage
+        shoot_nitrogen = (
+            _residue_fraction(self._frac_LV_harvested) * kiosk["NamountLV"]
+            + _residue_fraction(self._frac_ST_harvested) * kiosk["NamountST"]
+            + _residue_fraction(self._frac_SO_harvested) * kiosk["NamountSO"]
+        )
+        self._on_APPLY_N_SNOMIN(
+            amount=shoot,
+            application_depth=self._ploughing_depth,
+            cnratio=_residue_cn_ratio(shoot, shoot_nitrogen),
+            f_orgmat=1.0,
+            f_NH4N=0.0,
+            f_NO3N=0.0,
+            initial_age=0.99,
+        )
+        root = kiosk["WRT"]
+        self._on_APPLY_N_SNOMIN(
+            amount=root,
+            application_depth=kiosk["RD"],
+            cnratio=_residue_cn_ratio(root, kiosk["NamountRT"]),
+            f_orgmat=1.0,
+            f_NH4N=0.0,
+            f_NO3N=0.0,
+            initial_age=1.57,
+        )
 
     def _check_mass_balances(self, day, delt):
         states = self.states
@@ -671,9 +739,50 @@ def _sum_soil(value: torch.Tensor, batch_ndim: int) -> torch.Tensor:
     return value.sum(dim=tuple(range(soil_rank)))
 
 
-def _with_batch(value: torch.Tensor, batch: tuple) -> torch.Tensor:
-    """Repeat a per-layer tensor along a trailing batch axis."""
-    if not batch or value.shape[-len(batch) :] == batch:
+def _residue_fraction(fraction_harvested) -> torch.Tensor:
+    """Share of an organ that stays on the field."""
+    return 1.0 - _as_tensor(fraction_harvested)
+
+
+def _residue_cn_ratio(biomass: torch.Tensor, nitrogen: torch.Tensor) -> torch.Tensor:
+    """C:N ratio that puts ``nitrogen`` into the soil with ``biomass``.
+
+    A zero nitrogen amount gives a zero ratio. ``_application_organic`` then
+    adds no organic nitrogen, instead of inventing a minimum of 0.001 kg/ha.
+    The division uses a substitute denominator on that branch: ``torch.where``
+    still evaluates it, and dividing by zero would put NaNs into the backward
+    pass even though the forward value stays finite.
+    """
+    carbon = biomass * _OM_TO_C
+    present = nitrogen > 0
+    denominator = torch.where(present, nitrogen, torch.ones_like(nitrogen))
+    return torch.where(present, carbon / denominator, torch.zeros_like(carbon))
+
+
+def _per_layer(value: torch.Tensor, n_layers: int, batch: tuple) -> torch.Tensor:
+    """Broadcast a scalar or a batch of values to ``(n_layers, *batch)``."""
+    value = _with_batch(value, batch, soil_ndim=0)
+    return value.reshape((1, *batch)).expand((n_layers, *batch)).clone()
+
+
+def _amendment_row(per_layer: torch.Tensor, batch: tuple) -> torch.Tensor:
+    """Add the amendment axis: ``(n_layers, *batch)`` becomes ``(1, n_layers, *batch)``."""
+    return _with_batch(per_layer, batch, soil_ndim=1).unsqueeze(0)
+
+
+def _with_batch(value: torch.Tensor, batch: tuple, soil_ndim: int) -> torch.Tensor:
+    """Repeat ``value`` along a trailing batch axis.
+
+    ``soil_ndim`` is the rank in front of the batch: none for one value per
+    member, one for a layer axis, two for an amendment axis plus a layer axis.
+    The batch is already present only when the rank is that soil rank plus the
+    batch rank. A layer axis whose length equals the batch size then stays a
+    layer axis, instead of being read as the batch.
+    """
+    if not batch:
+        return value
+    batched_rank = soil_ndim + len(batch)
+    if value.dim() == batched_rank and value.shape[-len(batch) :] == batch:
         return value
     target = value.shape + batch
     expanded = value

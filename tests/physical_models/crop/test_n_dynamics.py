@@ -4,7 +4,7 @@ import datetime
 import torch
 from pcse.base.parameter_providers import ParameterProvider
 from pcse.base.variablekiosk import VariableKiosk
-from pcse.crop.n_dynamics import N_Crop_Dynamics as PcseNDynamics
+from pcse.crop.wofost.n_dynamics import N_Crop_Dynamics as PcseNDynamics
 from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.crop.n_dynamics import N_Crop_Dynamics
 

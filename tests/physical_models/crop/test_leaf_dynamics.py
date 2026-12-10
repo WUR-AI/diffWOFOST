@@ -6,7 +6,7 @@ import pytest
 import torch
 from pcse.base.parameter_providers import ParameterProvider
 from pcse.base.variablekiosk import VariableKiosk
-from pcse.crop.leaf_dynamics import WOFOST_Leaf_Dynamics_N as PcseLeafDynamicsN
+from pcse.crop.wofost.leaf_dynamics import WOFOST_Leaf_Dynamics_N as PcseLeafDynamicsN
 from pcse.models import Wofost72_PP
 from diffwofost.physical_models.config import Configuration
 from diffwofost.physical_models.crop.leaf_dynamics import WOFOST_Leaf_Dynamics
@@ -689,8 +689,8 @@ def test_nitrogen_stress_scales_age_driven_leaf_death():
         _close(diff.rates.DRLV, pcse.rates.DRLV)
 
 
-def test_juvenile_expansion_follows_water_and_nitrogen_stress():
-    """Sink-limited leaf expansion follows PCSE while the canopy is still juvenile."""
+def test_juvenile_expansion_matches_pcse():
+    """Exponential leaf expansion matches PCSE 6.1, which no longer scales it by stress."""
     _day, pcse, diff = _leaf_pair(dvs=0.1, nsllv=1.0, rfrgrl=0.5, span=40.0, rftra=0.4)
     _close(diff.rates.GLAIEX, pcse.rates.GLAIEX)
 

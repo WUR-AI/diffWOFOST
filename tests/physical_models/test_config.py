@@ -1,7 +1,8 @@
 import pytest
 import torch
 from pcse.agromanager import AgroManager
-from pcse.crop.phenology import DVS_Phenology
+from pcse.crop.wofost.phenology import DVS_Phenology
+from pcse.crop.wofost72 import Wofost72 as PcseWofost72
 from pcse.soil.classic_waterbalance import WaterbalancePP
 from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.config import Configuration
@@ -37,10 +38,10 @@ class TestConfiguration:
         assert config.CROP_COMPONENTS == {"example": {"class": DVS_Phenology}}
 
     def test_config_can_be_instantiated_from_a_default_pcse_config_file(self):
-        config = Configuration.from_pcse_config_file("Wofost72_Pheno.conf")
-        assert config.SOIL is None
-        assert config.CROP == DVS_Phenology
-        assert config.AGROMANAGEMENT == AgroManager
+        config = Configuration.from_pcse_config_file("Wofost72_PP.conf")
+        assert config.SOIL is WaterbalancePP
+        assert config.CROP is PcseWofost72
+        assert config.AGROMANAGEMENT is AgroManager
 
     def test_config_can_be_instantiated_from_a_custom_pcse_config_file(self):
         config_file_path = phy_data_folder / "Wofost72_Pheno_test.conf"

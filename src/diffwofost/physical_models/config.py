@@ -348,7 +348,8 @@ class Configuration:
         # Load file using execfile
         try:
             loc = {}
-            bytecode = compile(open(model_config_file).read(), model_config_file, "exec")
+            source = model_config_file.read_text()
+            bytecode = compile(source, model_config_file, "exec")
             exec(bytecode, {}, loc)
         except Exception as e:
             msg = f"Failed to load configuration from file {model_config_file}"

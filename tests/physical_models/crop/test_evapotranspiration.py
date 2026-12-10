@@ -612,7 +612,13 @@ class TestEvapotranspiration:
                 )
 
 
-def _minimal_parvalues(device: str, *, include_co2: bool = False, include_layers: bool = False):
+def _minimal_parvalues(
+    device: str,
+    *,
+    include_co2: bool = False,
+    include_layers: bool = False,
+    include_omegac: bool = True,
+):
     dtype = torch.float64
     pars: dict[str, object] = {
         "CFET": torch.tensor(1.0, dtype=dtype, device=device),
@@ -640,6 +646,8 @@ def _minimal_parvalues(device: str, *, include_co2: bool = False, include_layers
             SimpleNamespace(SMW=0.16, SMFCF=0.30, SM0=0.41, CRAIRC=0.06, Thickness=20.0),
         ]
         pars["soil_profile"] = soil_profile
+        if include_omegac:
+            pars["OMEGAC"] = torch.tensor(1.0, dtype=dtype, device=device)
 
     return ParameterProvider(cropdata=pars)
 
@@ -704,11 +712,12 @@ class TestEvapotranspirationVariants:
 
         kiosk = VariableKiosk()
         oid = 0
-        for name in ("DVS", "LAI", "RD", "SM"):
+        for name in ("DVS", "LAI", "RD", "SM", "DSOS"):
             kiosk.register_variable(oid, name, type="S", publish=True)
         kiosk.set_variable(oid, "DVS", torch.tensor(1.0, dtype=dtype, device=device))
         kiosk.set_variable(oid, "LAI", torch.tensor(3.0, dtype=dtype, device=device))
         kiosk.set_variable(oid, "RD", torch.tensor(40.0, dtype=dtype, device=device))
+        kiosk.set_variable(oid, "DSOS", torch.tensor(0.0, dtype=dtype, device=device))
         # Both layers saturated: SM > SM0 - CRAIRC (0.34 and 0.35)
         kiosk.set_variable(
             oid,
@@ -722,33 +731,73 @@ class TestEvapotranspirationVariants:
             ES0=torch.tensor(0.55, dtype=dtype, device=device),
         )
         module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), kiosk, pars)
-        return module, drv
+        return module, drv, kiosk
 
-    def test_layered_dsos_accumulates_across_days(self, device):
-        """The layered oxygen-stress counter must persist between simulated days.
+    def test_layered_oxygen_stress_follows_the_water_balance_counter(self, device):
+        """Layered oxygen stress reads DSOS from the water balance.
 
-        `DSOS` counts consecutive days with saturated layers, and the reduction of
-        transpiration reaches its maximum after four days. The counter is updated
-        inside `_layered_rates`, so the caller has to store it back on the module;
-        a counter reset every day leaves the reduction at its first-day value.
+        PCSE 6.1 does not count saturated layers inside evapotranspiration. With
+        the counter at zero the reduction stays at one; after four days it equals
+        the layer-specific maximum.
         """
-        module, drv = self._layered_module(device)
+        module, drv, kiosk = self._layered_module(device)
+        dtype = torch.float64
 
-        # Two saturated layers per day, capped at four days of accumulation
         module.calc_rates(datetime.date(2000, 1, 2), drv)
-        day1 = module.rates.RFOS.clone()
-        assert module._dsos.item() == 2
+        assert torch.allclose(module.rates.RFOS, torch.ones_like(module.rates.RFOS))
 
+        kiosk.set_variable(0, "DSOS", torch.tensor(4.0, dtype=dtype, device=device))
         module.calc_rates(datetime.date(2000, 1, 3), drv)
-        day2 = module.rates.RFOS.clone()
-        assert module._dsos.item() == 4
-        assert torch.all(day2 < day1)
-
-        module.calc_rates(datetime.date(2000, 1, 4), drv)
-        assert module._dsos.item() == 4
-        # Maximum reduction: RFOS equals the layer-specific rfosmx
         rfosmx = [(0.40 - 0.39) / 0.06, (0.41 - 0.39) / 0.06]
         assert module.rates.RFOS.tolist() == pytest.approx(rfosmx)
+
+    def test_missing_omegac_defaults_to_one(self, device):
+        """A wheat file without OMEGAC still builds, with no extra compensation.
+
+        The default stays on the module. A later crop value on the same
+        provider is what the next module reads.
+        """
+        dtype = torch.float64
+        pars = _minimal_parvalues(
+            device, include_co2=True, include_layers=True, include_omegac=False
+        )
+        module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), VariableKiosk(), pars)
+        assert torch.allclose(module.params.OMEGAC, torch.tensor(1.0, dtype=dtype, device=device))
+        assert "OMEGAC" not in pars
+
+        pars._cropdata["OMEGAC"] = torch.tensor(0.6, dtype=dtype, device=device)
+        later = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), VariableKiosk(), pars)
+        assert torch.allclose(later.params.OMEGAC, torch.tensor(0.6, dtype=dtype, device=device))
+
+    def test_layer_below_wilting_point_does_not_transpire(self, device):
+        """Uptake from a dry layer is zero rather than its negative availability."""
+        dtype = torch.float64
+        pars = _minimal_parvalues(device, include_co2=True, include_layers=True)
+        kiosk = VariableKiosk()
+        oid = 0
+        for name in ("DVS", "LAI", "RD", "SM"):
+            kiosk.register_variable(oid, name, type="S", publish=True)
+        kiosk.set_variable(oid, "DVS", torch.tensor(1.0, dtype=dtype, device=device))
+        kiosk.set_variable(oid, "LAI", torch.tensor(3.0, dtype=dtype, device=device))
+        kiosk.set_variable(oid, "RD", torch.tensor(30.0, dtype=dtype, device=device))
+        kiosk.set_variable(
+            oid,
+            "SM",
+            [
+                torch.tensor(0.05, dtype=dtype, device=device),
+                torch.tensor(0.30, dtype=dtype, device=device),
+            ],
+        )
+        drv = dict(
+            ET0=torch.tensor(0.5, dtype=dtype, device=device),
+            E0=torch.tensor(0.6, dtype=dtype, device=device),
+            ES0=torch.tensor(0.55, dtype=dtype, device=device),
+        )
+        module = EvapotranspirationCO2Layered(datetime.date(2000, 1, 1), kiosk, pars)
+        module.calc_rates(datetime.date(2000, 1, 2), drv)
+        assert torch.all(module.rates.TRALY >= 0)
+        assert torch.all(module.rates.TRA > 0)
+        assert torch.allclose(module.rates.TRALY[0], torch.zeros_like(module.rates.TRALY[0]))
 
     def test_layered_kernel_compiles_and_matches_eager(self, inductor_compiler):
         """`_layered_rates` must compile with fullgraph=True and give eager results.
@@ -758,14 +807,14 @@ class TestEvapotranspirationVariants:
         breaks the graph, which is what this test guards against. Skipped where
         inductor has no C++ compiler to build the generated kernel.
         """
-        module, drv = self._layered_module("cpu")
+        module, drv, _kiosk = self._layered_module("cpu")
         module.calc_rates(datetime.date(2000, 1, 2), drv)
         eager_tra = module.rates.TRA.clone()
         eager_rfos = module.rates.RFOS.clone()
 
         ComputeConfig.set_compile(True)
         try:
-            compiled_module, compiled_drv = self._layered_module("cpu")
+            compiled_module, compiled_drv, _kiosk = self._layered_module("cpu")
             compiled_module.calc_rates(datetime.date(2000, 1, 2), compiled_drv)
         finally:
             ComputeConfig.reset_to_defaults()
@@ -897,7 +946,7 @@ def test_co2_evapotranspiration_matches_pcse():
     """CO2-adjusted transpiration follows PCSE when the canopy has emerged."""
     from pcse.base.parameter_providers import ParameterProvider
     from pcse.base.variablekiosk import VariableKiosk
-    from pcse.crop.evapotranspiration import EvapotranspirationCO2 as PcseCO2
+    from pcse.crop.wofost.evapotranspiration import EvapotranspirationCO2 as PcseCO2
     from diffwofost.physical_models.config import ComputeConfig
 
     ComputeConfig.set_dtype(torch.float64)
@@ -980,3 +1029,55 @@ def test_co2_gradient_matches_numerical():
     assert torch.isfinite(autograd).all()
     assert autograd.item() != 0
     torch.testing.assert_close(autograd, numerical, rtol=1e-3, atol=1e-3)
+
+
+def test_omegac_gradient_matches_numerical():
+    """OMEGAC caps compensation, so actual transpiration depends on it."""
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    day = datetime.date(2010, 6, 1)
+    dtype = torch.float64
+    soil_profile = [
+        SimpleNamespace(SMW=0.10, SMFCF=0.35, SM0=0.45, CRAIRC=0.06, Thickness=50.0),
+        SimpleNamespace(SMW=0.10, SMFCF=0.35, SM0=0.45, CRAIRC=0.06, Thickness=50.0),
+    ]
+    crop = {
+        "CFET": torch.tensor(1.0, dtype=dtype),
+        "DEPNR": torch.tensor(4.5, dtype=dtype),
+        "KDIFTB": torch.tensor([0.0, 0.6, 2.0, 0.6], dtype=dtype),
+        "IAIRDU": torch.tensor(0.0, dtype=dtype),
+        "IOX": torch.tensor(0.0, dtype=dtype),
+        "CO2": torch.tensor(360.0, dtype=dtype),
+        "CO2TRATB": torch.tensor([40.0, 1.0, 1000.0, 1.0], dtype=dtype),
+        "soil_profile": soil_profile,
+    }
+    states = {
+        "DVS": torch.tensor(1.0, dtype=dtype),
+        "LAI": torch.tensor(3.0, dtype=dtype),
+        "RD": torch.tensor(40.0, dtype=dtype),
+        "SM": [torch.tensor(0.16, dtype=dtype), torch.tensor(0.16, dtype=dtype)],
+        "DSOS": torch.tensor(0.0, dtype=dtype),
+    }
+    weather = {"ET0": 0.5, "E0": 0.6, "ES0": 0.45}
+
+    def transpiration(omegac):
+        provider = ParameterProvider(cropdata={**crop, "OMEGAC": omegac})
+        kiosk = VariableKiosk()
+        for name, value in states.items():
+            kiosk.register_variable(0, name, type="S", publish=True)
+            kiosk.set_variable(0, name, value)
+        model = EvapotranspirationCO2Layered(day, kiosk, provider)
+        model.calc_rates(day, weather)
+        return model.rates.TRA
+
+    param = torch.nn.Parameter(torch.tensor(0.85, dtype=dtype))
+    loss = transpiration(param).sum()
+    autograd = torch.autograd.grad(loss, param)[0]
+    delta = 1e-4
+    with torch.no_grad():
+        high = transpiration(param.detach() + delta)
+        low = transpiration(param.detach() - delta)
+        numerical = (high - low).sum() / (2 * delta)
+    assert torch.isfinite(autograd).all()
+    assert autograd.item() != 0
+    torch.testing.assert_close(autograd, numerical, rtol=1e-3, atol=1e-4)
