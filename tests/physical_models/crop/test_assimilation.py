@@ -1,9 +1,16 @@
+import datetime
+from types import SimpleNamespace
 from unittest.mock import patch
 import pytest
 import torch
+from pcse.base.parameter_providers import ParameterProvider
+from pcse.base.variablekiosk import VariableKiosk
+from pcse.crop.wofost.assimilation import WOFOST81_Assimilation as PcseAssimilation
 from pcse.models import Wofost72_PP
+from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.config import Configuration
 from diffwofost.physical_models.crop.assimilation import WOFOST72_Assimilation
+from diffwofost.physical_models.crop.assimilation import WOFOST81_Assimilation
 from diffwofost.physical_models.test import EngineTestHelper
 from diffwofost.physical_models.test import calculate_numerical_grad
 from diffwofost.physical_models.test import get_test_data
@@ -483,14 +490,6 @@ class TestDiffAssimilationGradients:
 def test_wofost81_assimilation_matches_pcse():
     """WOFOST 8.1 gross assimilation follows PCSE below and above the LAI threshold
     for the SLN profile."""
-    import datetime
-    from types import SimpleNamespace
-    from pcse.base.parameter_providers import ParameterProvider
-    from pcse.base.variablekiosk import VariableKiosk
-    from pcse.crop.wofost.assimilation import WOFOST81_Assimilation as PcseAssimilation
-    from diffwofost.physical_models.config import ComputeConfig
-    from diffwofost.physical_models.crop.assimilation import WOFOST81_Assimilation
-
     ComputeConfig.set_dtype(torch.float64)
     ComputeConfig.set_device("cpu")
     day = datetime.date(2010, 6, 1)
@@ -529,14 +528,6 @@ def test_wofost81_assimilation_matches_pcse():
 
 def test_wofost81_tmpftb_follows_daytime_temperature():
     """A sloping TMPFTB is read at DTEMP, so the daily mean does not set it."""
-    import datetime
-    from types import SimpleNamespace
-    from pcse.base.parameter_providers import ParameterProvider
-    from pcse.base.variablekiosk import VariableKiosk
-    from pcse.crop.wofost.assimilation import WOFOST81_Assimilation as PcseAssimilation
-    from diffwofost.physical_models.config import ComputeConfig
-    from diffwofost.physical_models.crop.assimilation import WOFOST81_Assimilation
-
     ComputeConfig.set_dtype(torch.float64)
     ComputeConfig.set_device("cpu")
     day = datetime.date(2010, 6, 1)

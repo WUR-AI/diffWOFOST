@@ -22,31 +22,6 @@ def load_class(ref):
     return getattr(module, ref["qualname"])
 
 
-# PCSE 6.1 moved the WOFOST crop components but left Wofost72_Pheno.conf on the
-# old import. Longer names come first so ``nutrients.n_stress`` is not clipped.
-_PCSE61_CROP_IMPORTS = (
-    ("pcse.crop.nutrients.n_demand_uptake", "pcse.crop.wofost.n_demand_uptake"),
-    ("pcse.crop.nutrients.n_stress", "pcse.crop.wofost.n_stress"),
-    ("pcse.crop.storage_organ_dynamics", "pcse.crop.wofost.storage_organ_dynamics"),
-    ("pcse.crop.evapotranspiration", "pcse.crop.wofost.evapotranspiration"),
-    ("pcse.crop.leaf_dynamics", "pcse.crop.wofost.leaf_dynamics"),
-    ("pcse.crop.assimilation", "pcse.crop.wofost.assimilation"),
-    ("pcse.crop.partitioning", "pcse.crop.wofost.partitioning"),
-    ("pcse.crop.root_dynamics", "pcse.crop.wofost.root_dynamics"),
-    ("pcse.crop.stem_dynamics", "pcse.crop.wofost.stem_dynamics"),
-    ("pcse.crop.respiration", "pcse.crop.wofost.respiration"),
-    ("pcse.crop.n_dynamics", "pcse.crop.wofost.n_dynamics"),
-    ("pcse.crop.phenology", "pcse.crop.wofost.phenology"),
-)
-
-
-def _pcse61_config_source(source: str) -> str:
-    """Point a PCSE configuration file at the crop modules shipped in 6.1."""
-    for old, new in _PCSE61_CROP_IMPORTS:
-        source = source.replace(old, new)
-    return source
-
-
 class ComputeConfig:
     """Central configuration for device and dtype settings.
 
@@ -373,7 +348,7 @@ class Configuration:
         # Load file using execfile
         try:
             loc = {}
-            source = _pcse61_config_source(model_config_file.read_text())
+            source = model_config_file.read_text()
             bytecode = compile(source, model_config_file, "exec")
             exec(bytecode, {}, loc)
         except Exception as e:

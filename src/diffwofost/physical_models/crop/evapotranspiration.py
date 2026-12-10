@@ -577,7 +577,9 @@ class _DefaultParameters:
     """Parameter view that fills missing names without storing an override.
 
     ``ParameterProvider.set_override`` would stay on the shared provider and
-    hide a value that a later crop defines in its own data.
+    hide a value that a later crop defines in its own data. A class-level
+    ``Tensor`` default does not do this either: ``ParamTemplate`` raises when
+    a name is absent, before the trait default is used.
     """
 
     def __init__(self, provider, defaults):
@@ -797,11 +799,13 @@ class EvapotranspirationCO2Layered(_BaseEvapotranspiration):
         # Normalise the layered soil moisture outside the kernel: the layer-count
         # check raises, which cannot be part of a compiled graph.
         sm_layers = _stack_layers(k["SM"], self._n_layers, params_shape, self.dtype, self.device)
-        dsos = k["DSOS"] if "DSOS" in k else 0
-        if not isinstance(dsos, torch.Tensor):
+        dsos = k["DSOS"] if "DSOS" in k else None
+        # PCSE 6.1 publishes this counter as a Python int from the
+        # potential-production water balance.
+        if dsos is not None and not isinstance(dsos, torch.Tensor):
             dsos = torch.as_tensor(dsos, dtype=self.dtype, device=self.device)
-        else:
-            dsos = dsos.to(dtype=self.dtype, device=self.device)
+        if dsos is None:
+            dsos = torch.zeros(params_shape, dtype=self.dtype, device=self.device)
 
         (
             r.EVWMX,

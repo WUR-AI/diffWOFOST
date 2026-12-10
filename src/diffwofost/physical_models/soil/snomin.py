@@ -274,10 +274,12 @@ class SNOMIN(SimulationObject):
         # such as A0SOM already carry the batch axis.
         batch = tuple(params.shape)
         self._batch_ndim = len(batch)
+        # Organic pools are one amendment of every layer: two axes before the batch.
         age = _with_batch(torch.stack(age, dim=0).unsqueeze(0), batch, soil_ndim=2)
         orgmat = _with_batch(torch.stack(orgmat, dim=0).unsqueeze(0), batch, soil_ndim=2)
         corg = _with_batch(torch.stack(corg, dim=0).unsqueeze(0), batch, soil_ndim=2)
         norg = _with_batch(torch.stack(norg, dim=0).unsqueeze(0), batch, soil_ndim=2)
+        # Mineral nitrogen is one value per layer: only the layer axis before the batch.
         nh4 = _with_batch(nh4, batch, soil_ndim=1)
         no3 = _with_batch(no3, batch, soil_ndim=1)
 

@@ -77,9 +77,6 @@ def _augment_params_for_variant(crop_model_params_provider, variant: str, device
             ),
         ]
         crop_model_params_provider.set_override("soil_profile", soil_profile, check=False)
-        crop_model_params_provider.set_override(
-            "OMEGAC", torch.tensor(1.0, dtype=torch.float64, device=device), check=False
-        )
 
 
 def get_test_diff_evapotranspiration_model(device: str = "cpu"):
@@ -1032,3 +1029,55 @@ def test_co2_gradient_matches_numerical():
     assert torch.isfinite(autograd).all()
     assert autograd.item() != 0
     torch.testing.assert_close(autograd, numerical, rtol=1e-3, atol=1e-3)
+
+
+def test_omegac_gradient_matches_numerical():
+    """OMEGAC caps compensation, so actual transpiration depends on it."""
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    day = datetime.date(2010, 6, 1)
+    dtype = torch.float64
+    soil_profile = [
+        SimpleNamespace(SMW=0.10, SMFCF=0.35, SM0=0.45, CRAIRC=0.06, Thickness=50.0),
+        SimpleNamespace(SMW=0.10, SMFCF=0.35, SM0=0.45, CRAIRC=0.06, Thickness=50.0),
+    ]
+    crop = {
+        "CFET": torch.tensor(1.0, dtype=dtype),
+        "DEPNR": torch.tensor(4.5, dtype=dtype),
+        "KDIFTB": torch.tensor([0.0, 0.6, 2.0, 0.6], dtype=dtype),
+        "IAIRDU": torch.tensor(0.0, dtype=dtype),
+        "IOX": torch.tensor(0.0, dtype=dtype),
+        "CO2": torch.tensor(360.0, dtype=dtype),
+        "CO2TRATB": torch.tensor([40.0, 1.0, 1000.0, 1.0], dtype=dtype),
+        "soil_profile": soil_profile,
+    }
+    states = {
+        "DVS": torch.tensor(1.0, dtype=dtype),
+        "LAI": torch.tensor(3.0, dtype=dtype),
+        "RD": torch.tensor(40.0, dtype=dtype),
+        "SM": [torch.tensor(0.16, dtype=dtype), torch.tensor(0.16, dtype=dtype)],
+        "DSOS": torch.tensor(0.0, dtype=dtype),
+    }
+    weather = {"ET0": 0.5, "E0": 0.6, "ES0": 0.45}
+
+    def transpiration(omegac):
+        provider = ParameterProvider(cropdata={**crop, "OMEGAC": omegac})
+        kiosk = VariableKiosk()
+        for name, value in states.items():
+            kiosk.register_variable(0, name, type="S", publish=True)
+            kiosk.set_variable(0, name, value)
+        model = EvapotranspirationCO2Layered(day, kiosk, provider)
+        model.calc_rates(day, weather)
+        return model.rates.TRA
+
+    param = torch.nn.Parameter(torch.tensor(0.85, dtype=dtype))
+    loss = transpiration(param).sum()
+    autograd = torch.autograd.grad(loss, param)[0]
+    delta = 1e-4
+    with torch.no_grad():
+        high = transpiration(param.detach() + delta)
+        low = transpiration(param.detach() - delta)
+        numerical = (high - low).sum() / (2 * delta)
+    assert torch.isfinite(autograd).all()
+    assert autograd.item() != 0
+    torch.testing.assert_close(autograd, numerical, rtol=1e-3, atol=1e-4)
