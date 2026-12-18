@@ -11,6 +11,7 @@ from diffwofost.ml_models.crop.partitioning import PartitioningNN
 from diffwofost.physical_models.config import Configuration
 from diffwofost.physical_models.crop.partitioning import PartioningFactors
 from diffwofost.physical_models.crop.wofost72 import Wofost72
+from diffwofost.physical_models.engine import Engine
 from diffwofost.physical_models.override import normalize_components
 from diffwofost.physical_models.soil.classic_waterbalance import WaterbalanceFD
 from diffwofost.physical_models.soil.classic_waterbalance import WaterbalancePP
@@ -818,6 +819,42 @@ class TestWofost72_WLP:
                 torch.testing.assert_close(mixed[var][:n, el], uniform[var][:n, el])
         # sanity check: the two start types really behave differently
         assert not torch.equal(mixed["DVS"][:, 0], mixed["DVS"][:, 1])
+
+    @pytest.mark.parametrize("start_type", ["sowing", "emergence"])
+    def test_wofost72_with_staggered_crop_start_date(self, start_type, device):
+        # Each element of a batch with different start dates must match the run
+        # where the simulation itself starts on that date.
+        test_data_url = f"{phy_data_folder}/test_potentialproduction_wofost72_05.yaml"
+        params, weather, _, _ = prepare_engine_input(get_test_data(test_data_url), ["TDWI"])
+        params = dict(params.items()) | {"CROP_START_TYPE": start_type, "CROP_END_TYPE": "maturity"}
+        last_day = weather[-1]["DAY"]
+
+        def run(first, **overrides):
+            engine = Engine(config=wofost72_config)
+            engine.setup(
+                params | overrides,
+                weather[first:],
+                [{weather[first]["DAY"]: None}, {last_day: None}],
+            )
+            engine.run_till_terminate()
+            results = engine.get_output()
+            return {
+                var: torch.stack([r[var] for r in results]).cpu()
+                for var in wofost72_config.OUTPUT_VARS
+            }
+
+        offsets = [0, 10, 30]
+        start_dates = torch.tensor([weather[i]["DAY"].toordinal() for i in offsets], device=device)
+        batch = run(0, CROP_START_DATE=start_dates)
+        for el, offset in enumerate(offsets):
+            single = run(offset)
+            for var in wofost72_config.OUTPUT_VARS:
+                assert torch.all(torch.isfinite(batch[var][:, el])), var
+                values = batch[var][offset:, el]
+                n = min(len(values), len(single[var]))
+                torch.testing.assert_close(values[:n], single[var][:n])
+            # sanity check: the crop develops in the compared period
+            assert single["DVS"][n - 1] > 1
 
 
 @pytest.mark.usefixtures("fast_mode")
