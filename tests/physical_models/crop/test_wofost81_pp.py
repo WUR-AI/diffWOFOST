@@ -10,6 +10,7 @@ default of the WOFOST 8.1 classic site provider. Weather is the full
 import datetime as dt
 import tempfile
 from pathlib import Path
+import pandas as pd
 import torch
 from pcse.base import ParameterProvider as PcseParameterProvider
 from pcse.base import WeatherDataContainer
@@ -28,6 +29,7 @@ from diffwofost.physical_models.soil.soil_wrappers import SoilModuleWrapper_PP
 from diffwofost.physical_models.test import calculate_numerical_grad
 from diffwofost.physical_models.test import get_test_data
 from diffwofost.physical_models.variablekiosk import VariableKiosk
+from diffwofost.physical_models.weather import to_weather_data_iterator
 
 _WEATHER = (
     Path(__file__).resolve().parents[1] / "test_data" / "test_potentialproduction_wofost72_05.yaml"
@@ -235,3 +237,97 @@ def test_autograd_matches_numerical_gradient():
     assert torch.isfinite(autograd).all()
     assert torch.any(autograd != 0)
     torch.testing.assert_close(numerical, autograd, rtol=1e-3, atol=1e-3)
+
+
+def test_different_crops_and_locations_match_pcse():
+    """Maize, wheat and barley at three sites, run as one batch, match single PCSE runs.
+
+    Sites, seasons and start types come from three PCSE 7.2 potential-production files.
+    """
+    ComputeConfig.set_dtype(torch.float64)
+    ComputeConfig.set_device("cpu")
+    cases = {
+        10: ("maize", "Grain_maize_201"),
+        17: ("wheat", "Winter_wheat_101"),
+        30: ("barley", "Spring_barley_301"),
+    }
+    data_dir = _WEATHER.parent
+    runs = [get_test_data(data_dir / f"test_potentialproduction_wofost72_{n}.yaml") for n in cases]
+    calendars = [list(r["AgroManagement"][0].values())[0]["CropCalendar"] for r in runs]
+    crop, soil = YAMLCropDataProvider(Wofost81_PP), DummySoilDataProvider()
+    site = {"CO2": _CO2}
+    assert len({r["WeatherVariables"][0]["LAT"] for r in runs}) == len(runs)
+
+    # References: one PCSE run per crop, on the weather and season of its file
+    cropdata, references = [], []
+    for run, calendar, (name, variety) in zip(runs, calendars, cases.values(), strict=True):
+        crop.set_active_crop(name, variety)
+        cropdata.append(dict(crop))
+        calendar = calendar | {"crop_name": name, "variety_name": variety}
+        rows = [r | {"DTEMP": 0.5 * (r["TEMP"] + r["TMAX"])} for r in run["WeatherVariables"]]
+        model = Wofost81_PP(
+            PcseParameterProvider(cropdata=crop, soildata=soil, sitedata=site),
+            _CallableWeather([{k: v for k, v in r.items() if k != "SNOWDEPTH"} for r in rows]),
+            [
+                {
+                    calendar["crop_start_date"]: {
+                        "CropCalendar": calendar,
+                        "TimedEvents": None,
+                        "StateEvents": None,
+                    }
+                }
+            ],
+            output_vars=list(_DAILY),
+        )
+        model.run_till_terminate()
+        references.append(model.get_output())
+        assert references[-1][-1]["DVS"] == 2.0  # sanity check: the crop reaches maturity
+
+    # Weather: (DAY, RUN), NaN outside each run's period, filled since a crop is not active
+    # before its start and not compared after its end
+    weather = (
+        pd.concat({el: pd.DataFrame(r["WeatherVariables"]) for el, r in enumerate(runs)})
+        .rename_axis(["RUN", None])
+        .reset_index("RUN")
+        .assign(DAY=lambda df: pd.to_datetime(df["DAY"]))
+        .set_index(["DAY", "RUN"])
+        .drop(columns="SNOWDEPTH")
+        .to_xarray()
+    )
+    weather = weather.fillna(weather.mean("DAY"))
+
+    # Parameters: batched over the runs, with AFGEN tables padded with (0, 0) pairs
+    params = {}
+    for name in cropdata[0]:
+        values = [d[name] for d in cropdata]
+        if name.endswith("TB"):
+            length = max(map(len, values))
+            values = [v + [0.0] * (length - len(v)) for v in values]
+        params[name] = torch.tensor(values, dtype=torch.float64)
+    params |= (
+        dict(soil)
+        | site
+        | {
+            "CROP_START_DATE": torch.tensor([c["crop_start_date"].toordinal() for c in calendars]),
+            "CROP_START_TYPE": [c["crop_start_type"] for c in calendars],
+            "CROP_END_TYPE": "maturity",
+        }
+    )
+
+    first_day, last_day = (pd.Timestamp(d).date() for d in weather["DAY"].values[[0, -1]])
+    engine = Engine(
+        Configuration(CROP=Wofost81, SOIL=SoilModuleWrapper_PP, OUTPUT_VARS=list(_DAILY))
+    )
+    engine.setup(params, to_weather_data_iterator(weather), [{first_day: None}, {last_day: None}])
+    engine.run_till_terminate()
+    output = engine.get_output()
+    days = [o["day"] for o in output]
+
+    for el, reference in enumerate(references):
+        for ref in reference:
+            day = days.index(ref["day"])
+            for name in _DAILY:
+                if ref[name] is None:
+                    continue
+                actual = output[day][name].expand(len(runs))[el].item()
+                assert _close(actual, ref[name]), (el, ref["day"], name, actual, ref[name])

@@ -324,9 +324,12 @@ class DVS_Phenology(SimulationObject):
     | IS_ACTIVE | Whether this element has started (see note below) | Y   | -       |
 
     An element whose CROP_START_DATE lies in the future starts with
-    STAGE=-1 ("not started"). The state and rate variables DVS/TSUM/TSUME/
-    DTSUME/DTSUM/DVR are set NaN, until the simulation day reaches its own
-    start date; IS_ACTIVE is False for as long as this is the case. Once an
+    STAGE=-1 ("not started"). Until the simulation day reaches its own start
+    date, DVS is set to -0.1, i.e. "not emerged" for all other components
+    (which mask elements with DVS < 0 and derive their initial states from DVS),
+    while TSUM/TSUME/DTSUME/DTSUM/DVR are set to NaN. IS_ACTIVE is False for as
+    long as this is the case: use it (or STAGE) to distinguish elements that have
+    not started from those that are sown but have not emerged. Once an
     element has started, IS_ACTIVE stays True for the rest of the run,
     including after the element individually reaches maturity: a matured
     element keeps reporting its frozen final DVS/TSUM/TSUME and zero rates
@@ -482,16 +485,16 @@ class DVS_Phenology(SimulationObject):
         """Determine initial phenological state at simulation start.
 
         Elements whose CROP_START_DATE lies after the simulation's own start day
-        are not yet active: STAGE is set to -1 ("not started") and DVS/TSUM/TSUME
-        are set to NaN until their own start day is reached (see `integrate`).
+        are not yet active: until their own start day is reached (see `integrate`),
+        STAGE is set to -1 ("not started"), DVS to -0.1 and TSUM/TSUME to NaN.
 
         Args:
             day (datetime.date): Simulation start day.
 
         Returns:
             tuple: (DVS, DOS, DOE, STAGE, TSUM, TSUME, IS_ACTIVE)
-                DVS (Tensor): Initial development stage (-0.1 if sowing start,
-                    or DVSI if emergence start; NaN if not yet active).
+                DVS (Tensor): Initial development stage (-0.1 if sowing start or
+                    not yet active, DVSI if emergence start).
                 DOS (Tensor): Sowing date ordinal (or -1 if not applicable).
                 DOE (Tensor): Emergence date ordinal (or -1 if not applicable).
                 STAGE (Tensor): Integer stage code (-1=not started, 0=emerging, 1=vegetative).
@@ -521,7 +524,7 @@ class DVS_Phenology(SimulationObject):
         dos_today = torch.where(at_emergence, -self._ones, day0)
         dvs_today = torch.where(at_emergence, p.DVSI, -0.1 * self._ones)
 
-        DVS = torch.where(is_active, dvs_today, self._nan)
+        DVS = torch.where(is_active, dvs_today, -0.1)
         STAGE = torch.where(is_active, stage_today, -1.0)
         DOS = torch.where(is_active, dos_today, -1.0)
         DOE = torch.where(is_active, doe_today, -1.0)
@@ -829,7 +832,7 @@ def _phenology_integrate(
     # yet reached its own start date is inactive. DOS/DOE/DOA/DOM/DOH are
     # historical markers and are not masked here.
     IS_ACTIVE = STAGE != -1
-    DVS = torch.where(IS_ACTIVE, DVS, nan)
+    DVS = torch.where(IS_ACTIVE, DVS, -0.1)
     TSUM = torch.where(IS_ACTIVE, TSUM, nan)
     TSUME = torch.where(IS_ACTIVE, TSUME, nan)
     return TSUME, DVS, TSUM, STAGE, DOS, DOE, DOA, DOM, IS_ACTIVE

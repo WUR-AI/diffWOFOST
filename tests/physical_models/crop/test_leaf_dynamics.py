@@ -482,6 +482,39 @@ class TestLeafDynamics:
             )
 
 
+class _ShortLeafDynamics(WOFOST_Leaf_Dynamics):
+    INITIAL_LEAF_CLASSES = 4
+
+
+def test_leaf_dynamics_extends_leaf_classes(device):
+    # Starting from very short leaf-class arrays, which are extended several times during
+    # the run, must give the same results and gradients as the default arrays.
+    def run(component):
+        model = get_test_diff_leaf_model()
+        model.engine = EngineTestHelper(
+            config=Configuration(CROP=component, OUTPUT_VARS=["LAI", "TWLV"])
+        )
+        span = torch.nn.Parameter(model.crop_model_params_provider["SPAN"].clone())
+        tdwi = torch.nn.Parameter(model.crop_model_params_provider["TDWI"].clone())
+        output = model({"SPAN": span, "TDWI": tdwi})
+        grads = torch.autograd.grad(output["LAI"].sum() + output["TWLV"].sum(), [span, tdwi])
+        return output, grads, model.engine.crop.states.LVCUM.shape[0]
+
+    expected, expected_grads, default_size = run(WOFOST_Leaf_Dynamics)
+    actual, actual_grads, size = run(_ShortLeafDynamics)
+
+    n_days = len(actual["LAI"])
+    assert default_size == WOFOST_Leaf_Dynamics.INITIAL_LEAF_CLASSES
+    n_doublings = (size // _ShortLeafDynamics.INITIAL_LEAF_CLASSES).bit_length() - 1
+    assert size == _ShortLeafDynamics.INITIAL_LEAF_CLASSES * 2**n_doublings  # only doubled
+    assert n_doublings > 1 and size // 2 < n_days <= size  # extended several times, as needed
+    for var in ("LAI", "TWLV"):
+        torch.testing.assert_close(actual[var], expected[var], rtol=0, atol=0)
+    for actual_grad, expected_grad in zip(actual_grads, expected_grads, strict=True):
+        assert torch.all(torch.isfinite(actual_grad))
+        torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 @pytest.mark.usefixtures("fast_mode")
 class TestDiffLeafDynamicsGradients:
     """Parametrized tests for gradient calculations in leaf dynamics."""

@@ -40,6 +40,11 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
     the classes older than `SPAN` are the oldest ones and their living weight
     is a difference of two running totals as well.
 
+    The leaf-class arrays are allocated for `INITIAL_LEAF_CLASSES` classes (one
+    per simulated day) and their length is doubled whenever a run needs more, so
+    that runs of any length are supported while the array shapes (and thus the
+    compiled kernels) stay the same for the runs that fit.
+
     **Simulation parameters** (provide in cropdata dictionary)
 
     | Name   | Description                                                        | Type | Unit       |
@@ -125,7 +130,7 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
     # The following parameters are used to initialize and control the arrays that store information
     # on the leaf classes during the time integration: leaf area, age, and biomass.
     START_DATE = None  # Start date of the simulation
-    MAX_DAYS = 365  # Maximum number of days that can be simulated in one run (i.e. array lenghts)
+    INITIAL_LEAF_CLASSES = 365  # Initial length of the arrays, doubled when more days are simulated
 
     @property
     def device(self):
@@ -226,7 +231,7 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
         # Initialize leaf classes (leading axis). Classes not formed yet hold +inf in the
         # running totals, which keeps them sorted and never selected.
         WLV = torch.as_tensor(WLV, dtype=self.dtype, device=self.device).expand(params.shape)
-        cls_shape = (self.MAX_DAYS, *params.shape)
+        cls_shape = (self.INITIAL_LEAF_CLASSES, *params.shape)
         inf = float("inf")
         LVCUM = torch.full(cls_shape, inf, dtype=self.dtype, device=self.device)
         LACUM = torch.full(cls_shape, inf, dtype=self.dtype, device=self.device)
@@ -350,6 +355,8 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
         if idx <= last:
             msg = f"Leaf class {idx} was already formed (last class is {last})."
             raise ValueError(msg)
+        while idx >= states.LVCUM.shape[0]:
+            self._double_leaf_classes()
 
         LV_prev = states.LVCUM[last].clone() if torch.is_grad_enabled() else states.LVCUM[last]
         LA_prev = states.LACUM[last].clone() if torch.is_grad_enabled() else states.LACUM[last]
@@ -403,6 +410,20 @@ class WOFOST_Leaf_Dynamics(SimulationObject):
             rates.GLAIEX,
             rates.DRLV,
         )
+
+    def _double_leaf_classes(self) -> None:
+        """Double the length of the leaf-class arrays."""
+        states = self.states
+        size = states.LVCUM.shape[0]
+
+        def _pad(x, fill):
+            padding = x.new_full((size, *x.shape[1:]), fill)
+            return torch.cat([x, padding])
+
+        states.LVCUM = _pad(states.LVCUM, float("inf"))
+        states.LACUM = _pad(states.LACUM, float("inf"))
+        states.SLA = _pad(states.SLA, 0.0)
+        states.LVAGE = _pad(states.LVAGE, 0.0)
 
     def _apply_reallocation(self, LV_formed, LA_formed) -> torch.Tensor:
         """Scale living leaf classes when assimilates are reallocated.

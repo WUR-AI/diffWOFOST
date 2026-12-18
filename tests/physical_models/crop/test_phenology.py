@@ -553,10 +553,10 @@ class TestPhenologyDynamics:
         assert torch.all(is_active[:, 0])
         assert not torch.any(torch.isnan(dvs[:, 0]))
 
-        # element 1 and 2: inactive (DVS NaN) until its own start day, then active
+        # element 1 and 2: inactive (DVS = -0.1) until its own start day, then active
         for el in (1, 2):
             assert not torch.any(is_active[: offsets[el], el])
-            assert torch.all(torch.isnan(dvs[: offsets[el], el]))
+            assert torch.all(dvs[: offsets[el], el] == -0.1)
             assert torch.all(is_active[offsets[el] :, el])
             assert not torch.any(torch.isnan(dvs[offsets[el] :, el]))
             assert dos[offsets[el], el] == day0 + offsets[el]
