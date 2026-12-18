@@ -8,7 +8,6 @@ anthesis, 2 maturity).
 """
 
 import torch
-from pcse import exceptions as exc
 from pcse import signals
 from pcse.base import SimulationObject
 from pcse.traitlets import Enum
@@ -20,6 +19,7 @@ from diffwofost.physical_models.base import TensorStatesTemplate
 from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.deferred import defer
 from diffwofost.physical_models.kernels import kernel
+from diffwofost.physical_models.traitlets import EnumTensor
 from diffwofost.physical_models.traitlets import Tensor
 from diffwofost.physical_models.utils import AfgenTrait
 from diffwofost.physical_models.utils import _raise_latitude_error
@@ -300,6 +300,8 @@ class DVS_Phenology(SimulationObject):
     | DVSEND          | Final development stage                                   | SCr  | -       |
     | DTSMTB          | Daily increase in temperature sum as a function of daily  | TCr  | |C|     |
     |                 | mean temperature                                          |      |         |
+    | CROP_START_TYPE | "sowing" or "emergence"; may also be an array-like of     | SCr  | -       |
+    |                 | these strings with the batch shape (one per element)      |      |         |
     | CROP_START_DATE | Per-element override day (ordinal) for this element's     | SCr  | day     |
     |                 | crop start (sowing/emergence date, per CROP_START_TYPE);  |      | ordinal |
     |                 | -1 (default) uses the simulation's own start day for that |      |         |
@@ -362,7 +364,8 @@ class DVS_Phenology(SimulationObject):
 
     [!NOTE]
     The parameter IDSL it is not differentiable since it is a switch.
-    Similarly, CROP_START_DATE is not differentiable (it is a day-ordinal index).
+    Similarly, CROP_START_DATE (a day-ordinal index) and CROP_START_TYPE are not
+    differentiable.
     """
 
     # Placeholder for start/stop types and vernalisation module
@@ -390,7 +393,7 @@ class DVS_Phenology(SimulationObject):
         DVSI = Tensor(-99.0)
         DVSEND = Tensor(-99.0)
         DTSMTB = AfgenTrait()
-        CROP_START_TYPE = Enum(["sowing", "emergence"])
+        CROP_START_TYPE = EnumTensor(["sowing", "emergence"])
         CROP_END_TYPE = Enum(["maturity", "harvest", "earliest"])
         CROP_START_DATE = Tensor(-1.0)
 
@@ -446,6 +449,8 @@ class DVS_Phenology(SimulationObject):
         # day ordinal of the start day on the device, see integrate()
         self._day0 = day.toordinal()
         self._ordinal0 = torch.tensor(float(self._day0), dtype=self.dtype, device=self.device)
+        # per-element start type (index 1 in ["sowing", "emergence"])
+        self._start_at_emergence = self.params.CROP_START_TYPE == 1
 
         # Initialize rates and kiosk
         self.rates = self.RateVariables(kiosk, shape=shape)
@@ -507,22 +512,14 @@ class DVS_Phenology(SimulationObject):
         is_active = effective_start <= day0
 
         # Define initial stage type (emergence/sowing) and fill the
-        # respective day of sowing/emergence (DOS/DOE)
-        if p.CROP_START_TYPE == "emergence":
-            stage_today = 1.0  # 1 = vegetative
-            doe_today = day0
-            dos_today = -self._ones  # Not applicable
-            dvs_today = p.DVSI
-
-        elif p.CROP_START_TYPE == "sowing":
-            stage_today = 0.0  # 0 = emerging
-            dos_today = day0
-            doe_today = -self._ones  # Not yet occurred
-            dvs_today = -0.1 * self._ones
-
-        else:
-            msg = f"Unknown start type: {p.CROP_START_TYPE}"
-            raise exc.PCSEError(msg)
+        # respective day of sowing/emergence (DOS/DOE):
+        # - emergence -> stage = 1 (vegetative), DOS not applicable;
+        # - sowing -> stage = 0 (emerging), DOE not yet occurred.
+        at_emergence = self._start_at_emergence
+        stage_today = torch.where(at_emergence, self._ones, self._zeros)
+        doe_today = torch.where(at_emergence, day0, -self._ones)
+        dos_today = torch.where(at_emergence, -self._ones, day0)
+        dvs_today = torch.where(at_emergence, p.DVSI, -0.1 * self._ones)
 
         DVS = torch.where(is_active, dvs_today, self._nan)
         STAGE = torch.where(is_active, stage_today, -1.0)
@@ -670,7 +667,7 @@ class DVS_Phenology(SimulationObject):
                 r.DTSUM,
                 day_ordinal,
                 self._start_ordinal,
-                p.CROP_START_TYPE == "emergence",
+                self._start_at_emergence,
                 p.DVSI,
                 p.DVSEND,
                 self._ones,
@@ -795,16 +792,12 @@ def _phenology_integrate(
     # Check transition for not started -> emerging/vegetative (STAGE -1 -> 0/1)
     is_pending = STAGE == -1
     should_start = is_pending & (day_ordinal >= start_ordinal)
-    if start_at_emergence:
-        start_stage = 1.0
-        start_dvs = DVSI
-    else:
-        start_stage = 0.0
-        start_dvs = -0.1 * ones
+    start_stage = torch.where(start_at_emergence, ones, zeros)
+    start_dvs = torch.where(start_at_emergence, DVSI, -0.1 * ones)
 
     STAGE = torch.where(should_start, start_stage, STAGE)
     DOE = torch.where(should_start & start_at_emergence, day_ordinal, DOE)
-    DOS = torch.where(should_start & (not start_at_emergence), day_ordinal, DOS)
+    DOS = torch.where(should_start & ~start_at_emergence, day_ordinal, DOS)
     DVS = torch.where(should_start, start_dvs, DVS)
     TSUM = torch.where(should_start, zeros, TSUM)
     TSUME = torch.where(should_start, zeros, TSUME)

@@ -3,6 +3,8 @@ from unittest.mock import patch
 import pytest
 import torch
 from pcse.models import Wofost72_PP
+from traitlets_pcse import TraitError
+from diffwofost.physical_models.config import ComputeConfig
 from diffwofost.physical_models.config import Configuration
 from diffwofost.physical_models.crop.phenology import DVS_Phenology
 from diffwofost.physical_models.test import EngineTestHelper
@@ -626,6 +628,63 @@ class TestPhenologyDynamics:
         assert stage[-2, 1] == 2  # on the second-last day, element 1 is not yet mature
         assert stage[-1, 0] == 3  # on the last day, both elements are mature
         assert stage[-1, 1] == 3
+
+    @pytest.mark.parametrize("offsets", [[0, 0], [5, 0], [0, 5]])
+    def test_phenology_mixed_crop_start_type(self, offsets, device):
+        # A batch mixing sowing and emergence starts must match, element by element,
+        # the runs where all elements share the same start type.
+        outputs = _run_with_start_type(["sowing", "emergence"], offsets, device)
+        sowing = _run_with_start_type("sowing", offsets, device)
+        emergence = _run_with_start_type("emergence", offsets, device)
+
+        for var in START_TYPE_OUTPUT_VARS:
+            n = min(len(outputs[var]), len(sowing[var]))
+            torch.testing.assert_close(outputs[var][:n, 0], sowing[var][:n, 0], equal_nan=True)
+            n = min(len(outputs[var]), len(emergence[var]))
+            torch.testing.assert_close(outputs[var][:n, 1], emergence[var][:n, 1], equal_nan=True)
+
+        # sanity check: the two start types really behave differently
+        assert outputs["STAGE"][offsets[0], 0] == 0  # sowing -> emerging
+        assert outputs["STAGE"][offsets[1], 1] == 1  # emergence -> vegetative
+        assert outputs["DOE"][offsets[0], 0] == -1
+        assert outputs["DOS"][offsets[1], 1] == -1
+
+    def test_phenology_mixed_crop_start_type_compiled(self, inductor_compiler, device):
+        eager = _run_with_start_type(["sowing", "emergence"], [0, 5], device)
+        ComputeConfig.set_compile(True)
+        try:
+            compiled = _run_with_start_type(["sowing", "emergence"], [0, 5], device)
+        finally:
+            ComputeConfig.set_compile(False)
+        for var in START_TYPE_OUTPUT_VARS:
+            torch.testing.assert_close(compiled[var], eager[var], equal_nan=True)
+
+    def test_phenology_unknown_crop_start_type(self, device):
+        with pytest.raises(TraitError, match="CROP_START_TYPE"):
+            _run_with_start_type(["sowing", "planting"], [0, 0], device)
+
+
+START_TYPE_OUTPUT_VARS = ["DVS", "DVR", "TSUM", "TSUME", "STAGE", "DOS", "DOE", "DOA", "DOM"]
+
+
+def _run_with_start_type(start_type, offsets, device):
+    """Run a 2-element phenology batch with given start type(s) and start-date offsets."""
+    (
+        crop_model_params_provider,
+        weather_data_provider,
+        agro_management_inputs,
+        day0,
+    ) = _prepare_batch_phenology_input(len(offsets))
+    start_dates = torch.tensor([day0 + o for o in offsets], dtype=torch.int64, device=device)
+    crop_model_params_provider.set_override("CROP_START_DATE", start_dates, check=False)
+    crop_model_params_provider.set_override("CROP_START_TYPE", start_type, check=False)
+
+    config = Configuration(CROP=DVS_Phenology, OUTPUT_VARS=START_TYPE_OUTPUT_VARS)
+    engine = EngineTestHelper(config=config)
+    engine.setup(crop_model_params_provider, weather_data_provider, agro_management_inputs)
+    engine.run_till_terminate()
+    results = engine.get_output()
+    return {var: torch.stack([r[var] for r in results]).cpu() for var in START_TYPE_OUTPUT_VARS}
 
 
 @pytest.mark.usefixtures("fast_mode")
